@@ -14,14 +14,10 @@
 #include <pspkernel.h>
 #include "kcall-loader.h"
 
-#if defined(KIRK_PSPLINK_HOST0)
-  #define PRX_FILE "host0:/kcall.prx"
-#elif defined(KIRK_STANDALONE)
-  /* PSP sets the standalone application's CWD to its EBOOT.PBP folder. */
-  #define PRX_FILE "./kcall.prx"
-#else
-  #define PRX_FILE "./kcall.prx"
-#endif
+/* Relative to the folder the module was launched from (the SDK start-up code
+ * sets the CWD there): next to the EBOOT.PBP, or next to the PRX on host0:/
+ * under PSPLink. */
+#define PRX_FILE "./kcall.prx"
 extern unsigned char embedded_kcall[];
 extern unsigned int embedded_kcall_len;
 

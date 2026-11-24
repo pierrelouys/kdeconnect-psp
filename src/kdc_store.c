@@ -1,17 +1,20 @@
 #include "kdc_store.h"
+#include "kdc_storage.h"
 
 #include <pspiofilemgr.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define SETTINGS_PATH KDC_BASE "settings.txt"
+#define SETTINGS_PATH KDC_BASE "settings.ini"
+#define INI_SECTION   "[settings]"
 #define PEERS_PATH    KDC_BASE "peers.txt"
 
 void kdc_store_init(void)
 {
   sceIoMkdir(KDC_DIR_PAIRED, 0777);
   sceIoMkdir(KDC_DIR_RECEIVED, 0777);
+  sceIoMkdir(kdc_save_dir(), 0777);     /* the folder chosen in Settings */
 }
 
 int kdc_read_file(const char *path, unsigned char **data, size_t *len)
@@ -116,10 +119,11 @@ int kdc_settings_set(const char *key, const char *value)
   int rc;
 
   if (kdc_read_file(SETTINGS_PATH, &data, &len) != 0) { data = NULL; len = 0; }
-  cap = len + klen + strlen(value) + 8;
+  cap = len + klen + strlen(value) + sizeof(INI_SECTION) + 8;
   out = (char *)malloc(cap);
   if (!out) { free(data); return -1; }
 
+  used += (size_t)sprintf(out + used, "%s\n", INI_SECTION);
   p = data ? (char *)data : NULL;
   while (p && *p) {
     char *nl = strchr(p, '\n');
@@ -128,7 +132,7 @@ int kdc_settings_set(const char *key, const char *value)
     if (nl) { *nl = 0; p = nl + 1; } else p = NULL;
     ll = strlen(line);
     if (ll && line[ll - 1] == '\r') line[--ll] = 0;
-    if (ll == 0) continue;
+    if (ll == 0 || strcmp(line, INI_SECTION) == 0) continue;
     if (ll > klen && strncmp(line, key, klen) == 0 && line[klen] == '=') continue;
     memcpy(out + used, line, ll);
     used += ll;
@@ -139,6 +143,65 @@ int kdc_settings_set(const char *key, const char *value)
   free(out);
   free(data);
   return rc;
+}
+
+/* ---- save folder / typed settings ----------------------------------------- */
+
+static char g_save_dir[200] = "";
+
+void kdc_path_join(const char *dir, const char *name, char *out, size_t n)
+{
+  size_t dl = strlen(dir);
+  snprintf(out, n, "%s%s%s", dir, (dl && dir[dl - 1] == '/') ? "" : "/", name);
+}
+
+static void trim_dir(char *d)
+{
+  size_t n = strlen(d);
+  /* keep "ms0:/" intact, strip other trailing slashes */
+  while (n > 1 && d[n - 1] == '/' && d[n - 2] != ':') d[--n] = 0;
+}
+
+const char *kdc_save_dir(void)
+{
+  if (!g_save_dir[0]) {
+    char v[200];
+    if (kdc_settings_get("savedir", v, sizeof(v)) == 0 && v[0]) {
+      strncpy(g_save_dir, v, sizeof(g_save_dir) - 1);
+      g_save_dir[sizeof(g_save_dir) - 1] = 0;
+    } else {
+      /* "received" next to the app, as a full path where it is known. */
+      snprintf(g_save_dir, sizeof(g_save_dir), "%s", kdc_storage_default_dir());
+    }
+    trim_dir(g_save_dir);
+  }
+  return g_save_dir;
+}
+
+int kdc_save_dir_set(const char *dir)
+{
+  char d[200];
+  if (!dir || !dir[0] || strlen(dir) >= sizeof(d)) return -1;
+  strcpy(d, dir);
+  trim_dir(d);
+  sceIoMkdir(d, 0777);                       /* fine if it already exists */
+  if (kdc_settings_set("savedir", d) != 0) return -1;
+  strcpy(g_save_dir, d);
+  return 0;
+}
+
+int kdc_setting_int(const char *key, int def)
+{
+  char v[16];
+  if (kdc_settings_get(key, v, sizeof(v)) != 0) return def;
+  return atoi(v);
+}
+
+int kdc_setting_set_int(const char *key, int v)
+{
+  char b[16];
+  snprintf(b, sizeof(b), "%d", v);
+  return kdc_settings_set(key, b);
 }
 
 /* ---- trusted devices ---------------------------------------------------- */

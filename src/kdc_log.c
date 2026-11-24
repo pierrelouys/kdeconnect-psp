@@ -1,5 +1,6 @@
 #include "kdc_log.h"
 #include "kdc_paths.h"
+#include "kdc_store.h"
 
 #include <pspkernel.h>
 #include <pspiofilemgr.h>
@@ -14,9 +15,32 @@ static SceUID g_fd = -1;
 
 void kdc_log_init(void)
 {
-  if (g_fd >= 0) return;
+  if (g_fd >= 0 || !kdc_log_setting()) return;
   g_fd = sceIoOpen(LOG_PATH, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
   if (g_fd >= 0) kdc_log("kdeconnect-psp started");
+}
+
+int kdc_log_enabled(void)
+{
+  return g_fd >= 0;
+}
+
+int kdc_log_setting(void)
+{
+  return kdc_setting_int("log", 1) != 0;
+}
+
+void kdc_log_set(int on)
+{
+  kdc_setting_set_int("log", on ? 1 : 0);
+  if (on && g_fd < 0) {
+    g_fd = sceIoOpen(LOG_PATH, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+    if (g_fd >= 0) kdc_log("logging turned on");
+  } else if (!on && g_fd >= 0) {
+    kdc_log("logging turned off");
+    sceIoClose(g_fd);
+    g_fd = -1;
+  }
 }
 
 void kdc_log(const char *fmt, ...)

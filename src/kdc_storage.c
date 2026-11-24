@@ -32,39 +32,33 @@ void kdc_storage_init(void)
 {
   char cwd[256] = "";
   const char *dev;
-  int from_cwd = 0;
-  size_t n;
 
   if (g_inited) return;
   g_inited = 1;
 
   if (getcwd(cwd, sizeof(cwd)) == NULL) cwd[0] = 0;
 
-  if (prefix_ci(cwd, "ms0:"))      { dev = "ms0:"; from_cwd = 1; }
-  else if (prefix_ci(cwd, "ef0:")) { dev = "ef0:"; from_cwd = 1; }
+  if (prefix_ci(cwd, "ms0:"))      dev = "ms0:";
+  else if (prefix_ci(cwd, "ef0:")) dev = "ef0:";
   else if (dev_has_psp("ms0:"))    dev = "ms0:";
   else if (dev_has_psp("ef0:"))    dev = "ef0:";
   else                             dev = "ms0:";
   snprintf(g_root, sizeof(g_root), "%s/", dev);
 
-#ifdef KDC_PSPLINK
+  /* Default save folder: relative to the launch folder. */
   snprintf(g_others, sizeof(g_others), "%s", KDC_DIR_RECEIVED);
-  (void)from_cwd;
-#else
-  if (from_cwd) {
-    n = strlen(cwd);
-    while (n > 0 && cwd[n - 1] == '/') cwd[--n] = 0;
-    snprintf(g_others, sizeof(g_others), "%s/received", cwd);
-  } else {
-    snprintf(g_others, sizeof(g_others), "%s", KDC_DIR_RECEIVED);
-  }
-#endif
 }
 
 const char *kdc_storage_root(void)
 {
   kdc_storage_init();
   return g_root;
+}
+
+const char *kdc_storage_default_dir(void)
+{
+  kdc_storage_init();
+  return g_others;
 }
 
 static const char *ext_of(const char *name)
@@ -99,13 +93,19 @@ kdc_kind kdc_kind_of(const char *filename)
   return KDC_KIND_OTHER;
 }
 
+int kdc_storage_sort_enabled(void)
+{
+  return kdc_setting_int("sortmedia", 1) != 0;
+}
+
 void kdc_storage_path(kdc_kind k, char *out, size_t n)
 {
   kdc_storage_init();
+  if (k != KDC_KIND_OTHER && !kdc_storage_sort_enabled()) k = KDC_KIND_OTHER;
   switch (k) {
     case KDC_KIND_PICTURE: snprintf(out, n, "%sPICTURE", g_root); break;
     case KDC_KIND_VIDEO:   snprintf(out, n, "%sVIDEO", g_root); break;
-    default:               snprintf(out, n, "%s", g_others); break;
+    default:               snprintf(out, n, "%s", kdc_save_dir()); break;
   }
 }
 

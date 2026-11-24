@@ -1,23 +1,34 @@
-# Convenience wrapper around CMake. Parallelism always follows nproc.
+# Convenience wrapper around CMake. One build directory, one compile: both the
+# EBOOT.PBP and the PSPLink PRX are linked from the same object files.
+# Parallelism always follows nproc.
 JOBS ?= $(shell nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
 PSPDEV ?= $(HOME)/pspdev
 TOOLCHAIN := $(PSPDEV)/psp/share/pspdev.cmake
+BUILD := build
 
-.PHONY: all standalone psplink run clean
+.PHONY: all configure standalone psplink dist run clean
 
-all: standalone psplink
+all: dist
 
-standalone:
-	cmake -S . -B build-standalone -DCMAKE_TOOLCHAIN_FILE=$(TOOLCHAIN)
-	cmake --build build-standalone --parallel $(JOBS)
+configure:
+	cmake -S . -B $(BUILD) -DCMAKE_TOOLCHAIN_FILE=$(TOOLCHAIN)
 
-psplink:
-	cmake -S . -B build-psplink -DCMAKE_TOOLCHAIN_FILE=$(TOOLCHAIN) -DBUILD_PSPLINK=ON
-	cmake --build build-psplink --parallel $(JOBS)
+# build/standalone/EBOOT.PBP
+standalone: configure
+	cmake --build $(BUILD) --target kdeconnect-psp --parallel $(JOBS)
 
-# Build both variants, then load the PRX through PSPLink.
+# build/psplink/kdeconnect-psp.prx (reuses the objects from `standalone`)
+psplink: configure
+	cmake --build $(BUILD) --target kdeconnect-psp-prx --parallel $(JOBS)
+
+# Build everything once and stage dist/.
+dist: configure
+	cmake --build $(BUILD) --parallel $(JOBS)
+	./tools/stage-dist.sh $(BUILD)
+
+# Build, stage, then load the PRX through PSPLink.
 run:
 	./tools/psplink/run.sh
 
 clean:
-	rm -rf build-standalone build-psplink dist
+	rm -rf $(BUILD) build-standalone build-psplink dist

@@ -7,6 +7,7 @@
 #include <pspkernel.h>
 
 #include "mbedtls/entropy.h"
+#include "mbedtls/sha256.h"
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/ecp.h"
@@ -46,34 +47,169 @@ static const int g_suites[] = {
   0
 };
 
-/* ---- entropy: KIRK hardware generator ------------------------------------ */
+/* ---- entropy: KIRK hardware generator ------------------------------------
+ *
+ * What is known about KIRK command 0x0F (see the kirk-rng notes) and how this
+ * code relies on it:
+ *  - Every call takes a fresh 256-bit hardware TRNG sample, compresses it with
+ *    SHA-1 inside KIRK and runs one deterministic generator step on it. A draw
+ *    therefore carries at most 160 bits, however good the sample was.
+ *  - No health test of the noise source is visible in KIRK's ROM, and the
+ *    conditioning hides a failing source from statistics, so only outright
+ *    failures can be detected from outside: zeros, a stuck or repeating
+ *    output, a sequence that replays after every launch.
+ *  - The input block is always all zero. With constant input the output is a
+ *    fixed function of the hardware sample alone, so an output that repeats
+ *    means the sample repeated. Mixing other values into the input would make
+ *    a stuck source look healthy, so it is deliberately left at zero.
+ *  - Command 0x0E only steps the generator without taking a new sample and is
+ *    never used.
+ * Any failed check stops the app; there is no other source to fall back to. */
 
+#define KIRK_REC       28     /* 8-byte counter field + 20 random bytes */
+#define KIRK_RND       20
+#define KIRK_HIST      32     /* recent draws a new draw is compared with */
+#define KIRK_STARTUP   64     /* draws examined (then discarded) at start-up */
+#define KIRK_SEEN_MAX  16     /* launches remembered by the replay check */
+#define KIRK_SEEN_PATH KDC_BASE "kirk.seen"
+/* Bytes taken from KIRK for every seed or reseed of the DRBG. The DRBG needs
+ * 48 bytes (384 bits); 256 bytes is 13 draws, over 2000 bits of nominal
+ * entropy, so the seed stays full-strength even if each draw carries only a
+ * fraction of what the 160-bit output allows. */
+#define KIRK_SEED_BYTES 256
+
+static unsigned g_kirk_draws = 0;           /* validated draws so far */
+static const char *g_kirk_fail = NULL;      /* why KIRK was rejected, if it was */
+static unsigned char g_hist[KIRK_HIST][KIRK_RND];
+static unsigned g_hist_n = 0;               /* draws recorded in g_hist */
+
+/* Checks one raw 28-byte record and remembers it. 0 = fine. */
+static int kirk_check(const unsigned char *rec)
+{
+  unsigned i, n = g_hist_n < KIRK_HIST ? g_hist_n : KIRK_HIST;
+  int ctr_nz = 0, rnd_nz = 0;
+
+  for (i = 0; i < 8; ++i)       if (rec[i]) ctr_nz = 1;
+  for (i = 8; i < KIRK_REC; ++i) if (rec[i]) rnd_nz = 1;
+  if (!ctr_nz) { g_kirk_fail = "KIRK did not run the command (counter is zero)"; return -1; }
+  if (!rnd_nz) { g_kirk_fail = "KIRK returned an all-zero draw"; return -1; }
+  for (i = 0; i < n; ++i) {
+    if (memcmp(g_hist[i], rec + 8, KIRK_RND) == 0) {
+      g_kirk_fail = "KIRK repeated an earlier output (stuck generator)";
+      return -1;
+    }
+  }
+  memcpy(g_hist[g_hist_n % KIRK_HIST], rec + 8, KIRK_RND);
+  g_hist_n++;
+  g_kirk_draws++;
+  return 0;
+}
+
+/* mbedtls entropy source: raw KIRK draws, each one checked. */
 static int kirk_entropy(void *data, unsigned char *out, size_t len, size_t *olen)
 {
-  static unsigned char buf[28 * 4] __attribute__((aligned(64)));
+  static unsigned char buf[KIRK_REC * 4] __attribute__((aligned(64)));
   size_t got = 0;
   (void)data;
 
   while (got < len) {
-    size_t need = len - got;
-    unsigned int draws = (unsigned int)((need + 19) / 20);
+    unsigned int draws = (unsigned int)((len - got + KIRK_RND - 1) / KIRK_RND);
     int rc, d;
     if (draws > 4) draws = 4;
     rc = kirk_trng_bulk(buf, draws);
-    if (rc <= 0) return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+    if (rc <= 0) { g_kirk_fail = "KIRK command failed"; goto fail; }
     for (d = 0; d < rc && got < len; ++d) {
+      const unsigned char *rec = buf + d * KIRK_REC;
       int i;
-      for (i = 0; i < 20 && got < len; ++i)
-        out[got++] = buf[d * 28 + 8 + i]; /* skip the 8-byte counter field */
+      if (kirk_check(rec) != 0) goto fail;
+      for (i = 0; i < KIRK_RND && got < len; ++i)
+        out[got++] = rec[8 + i];            /* skip the 8-byte counter field */
     }
   }
   memset(buf, 0, sizeof(buf));
   *olen = len;
   return 0;
+
+fail:
+  memset(buf, 0, sizeof(buf));
+  *olen = 0;
+  return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+}
+
+/* Start-up test: examines a batch of draws before anything is seeded from
+ * KIRK, and rejects the generator if its first output of this launch equals
+ * the first output of an earlier launch (a source that replays the same
+ * sequence after every power-up). These draws are discarded, never used as
+ * key material, so recording a short fingerprint of the first one reveals
+ * nothing about any key. */
+static int kirk_startup_test(void)
+{
+  static unsigned char buf[KIRK_REC * 16] __attribute__((aligned(64)));
+  unsigned char fp[32], hashin[13 + KIRK_RND], *seen = NULL, *nf = NULL;
+  size_t seen_len = 0, count = 0, skip = 0, i;
+  unsigned done = 0;
+  int rc = 0, first = 1;
+
+  while (done < KIRK_STARTUP) {
+    int got, d;
+    got = kirk_trng_bulk(buf, 16);
+    if (got <= 0) { g_kirk_fail = "KIRK command failed"; rc = -1; goto out; }
+    for (d = 0; d < got && done < KIRK_STARTUP; ++d, ++done) {
+      const unsigned char *rec = buf + d * KIRK_REC;
+      if (kirk_check(rec) != 0) { rc = -1; goto out; }
+      if (first) {
+        memcpy(hashin, "kdc-kirk-seen", 13);
+        memcpy(hashin + 13, rec + 8, KIRK_RND);
+        rc = mbedtls_sha256_ret(hashin, sizeof(hashin), fp, 0);
+        if (rc != 0) goto out;
+        first = 0;
+      }
+    }
+  }
+
+  if (kdc_file_exists(KIRK_SEEN_PATH)) {
+    if (kdc_read_file(KIRK_SEEN_PATH, &seen, &seen_len) != 0) {
+      g_kirk_fail = "could not read the KIRK launch record";
+      rc = -1; goto out;
+    }
+  }
+  count = seen_len / 8;                       /* a torn tail entry is dropped */
+  for (i = 0; i < count; ++i) {
+    if (memcmp(seen + i * 8, fp, 8) == 0) {
+      g_kirk_fail = "KIRK gave the same first output as an earlier launch";
+      rc = -1; goto out;
+    }
+  }
+  if (count >= KIRK_SEEN_MAX) {               /* keep the newest entries */
+    skip = count - (KIRK_SEEN_MAX - 1);
+    count = KIRK_SEEN_MAX - 1;
+  }
+  nf = (unsigned char *)malloc((count + 1) * 8);
+  if (!nf) { g_kirk_fail = "out of memory"; rc = -1; goto out; }
+  if (count) memcpy(nf, seen + skip * 8, count * 8);
+  memcpy(nf + count * 8, fp, 8);
+  if (kdc_write_file(KIRK_SEEN_PATH, nf, (count + 1) * 8) != 0) {
+    g_kirk_fail = "could not record the KIRK launch check";
+    rc = -1;
+  }
+out:
+  free(nf);
+  free(seen);
+  memset(buf, 0, sizeof(buf));
+  return rc;
+}
+
+unsigned kdc_tls_kirk_draws(void)
+{
+  return g_kirk_draws;
 }
 
 void kdc_tls_errstr(int rc, char *buf, size_t n)
 {
+  if (g_kirk_fail) {
+    snprintf(buf, n, "KIRK check failed: %s", g_kirk_fail);
+    return;
+  }
   mbedtls_strerror(rc, buf, n);
 }
 
@@ -141,6 +277,11 @@ static int generate_identity(char *id_out)
   mbedtls_mpi serial;
   int rc, i;
 
+  /* Pull fresh KIRK entropy into the DRBG right before any identity material
+   * is drawn, so the device id, key, serial and signature all follow a reseed
+   * from the hardware generator. A KIRK failure aborts generation. */
+  rc = mbedtls_ctr_drbg_reseed(&g_drbg, (const unsigned char *)"identity", 8);
+  if (rc != 0) return rc;
   rc = mbedtls_ctr_drbg_random(&g_drbg, rnd, sizeof(rnd));
   if (rc != 0) return rc;
   for (i = 0; i < 16; ++i) {
@@ -156,6 +297,8 @@ static int generate_identity(char *id_out)
   mbedtls_pk_free(&g_key);
   mbedtls_pk_init(&g_key);
   rc = mbedtls_pk_setup(&g_key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY));
+  if (rc != 0) return rc;
+  rc = mbedtls_ctr_drbg_reseed(&g_drbg, (const unsigned char *)"eckey", 5);
   if (rc != 0) return rc;
   rc = mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(g_key),
                            mbedtls_ctr_drbg_random, &g_drbg);
@@ -270,11 +413,18 @@ int kdc_tls_init(char device_id[KDC_ID_MAX])
   if (g_ready) return 0;
 
   mbedtls_entropy_init(&g_entropy);
+  /* mbedtls_entropy_init() registers the platform source, which on the PSP
+   * is getentropy() = a Mersenne Twister seeded from the clock. Drop it so
+   * the KIRK hardware generator is the only entropy source: if KIRK fails
+   * there is nothing to fall back to and seeding fails. */
+  g_entropy.source_count = 0;
   mbedtls_ctr_drbg_init(&g_drbg);
   mbedtls_pk_init(&g_key);
   mbedtls_x509_crt_init(&g_crt);
 
-  rc = mbedtls_entropy_add_source(&g_entropy, kirk_entropy, NULL, 32,
+  rc = kirk_startup_test();
+  if (rc != 0) return rc;
+  rc = mbedtls_entropy_add_source(&g_entropy, kirk_entropy, NULL, KIRK_SEED_BYTES,
                                   MBEDTLS_ENTROPY_SOURCE_STRONG);
   if (rc != 0) return rc;
   rc = mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_entropy,
@@ -319,7 +469,12 @@ const unsigned char *kdc_tls_own_der(size_t *len)
 static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
   kdc_conn *c = (kdc_conn *)ctx;
-  int r = (int)send(c->fd, buf, len, 0);
+  int w, r;
+  /* Never block in send(): a stalled peer must not freeze the UI. */
+  w = kdc_sock_wait_write(c->fd, 50);
+  if (w < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
+  if (w == 0) return MBEDTLS_ERR_SSL_WANT_WRITE;
+  r = (int)send(c->fd, buf, len, 0);
   if (r < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
   return r;
 }
@@ -335,6 +490,17 @@ static int bio_recv(void *ctx, unsigned char *buf, size_t len)
   if (r == 0) return MBEDTLS_ERR_NET_CONN_RESET;
   if (r < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
   return r;
+}
+
+void kdc_conn_set_abort(kdc_conn *c, int (*fn)(void *), void *arg)
+{
+  c->abort_cb = fn;
+  c->abort_arg = arg;
+}
+
+static int aborted(kdc_conn *c)
+{
+  return c->abort_cb && c->abort_cb(c->abort_arg);
 }
 
 void kdc_conn_init(kdc_conn *c)
@@ -355,7 +521,7 @@ int kdc_conn_handshake(kdc_conn *c, int fd, int as_server, int timeout_ms)
   int rc;
 
   c->fd = fd;
-  c->poll_ms = 100;
+  c->poll_ms = 50;
   mbedtls_ssl_init(&c->ssl);
   c->ssl_ready = 1;
 
@@ -368,6 +534,7 @@ int kdc_conn_handshake(kdc_conn *c, int fd, int as_server, int timeout_ms)
     if (rc == 0) return 0;
     if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE)
       return rc;
+    if (aborted(c)) return KDC_ERR_ABORTED;
     if (now_ms() > deadline) return -1;
   }
 }
@@ -401,13 +568,14 @@ int kdc_conn_read(kdc_conn *c, void *buf, size_t len, int wait_ms)
 int kdc_conn_write(kdc_conn *c, const void *buf, size_t len)
 {
   size_t off = 0;
-  int spins = 0;
-  c->poll_ms = 50;
+  unsigned long long last_progress = now_ms();
+  c->poll_ms = 20;
   while (off < len) {
     int r = mbedtls_ssl_write(&c->ssl, (const unsigned char *)buf + off, len - off);
-    if (r > 0) { off += (size_t)r; spins = 0; continue; }
+    if (r > 0) { off += (size_t)r; last_progress = now_ms(); continue; }
     if (r == MBEDTLS_ERR_SSL_WANT_WRITE || r == MBEDTLS_ERR_SSL_WANT_READ) {
-      if (++spins > 2000) return -1;
+      if (aborted(c)) return KDC_ERR_ABORTED;
+      if (now_ms() - last_progress > 20000) return -1;   /* peer stopped reading */
       continue;
     }
     return r < 0 ? r : -1;
@@ -418,8 +586,9 @@ int kdc_conn_write(kdc_conn *c, const void *buf, size_t len)
 void kdc_conn_close(kdc_conn *c)
 {
   if (c->ssl_ready) {
-    c->poll_ms = 50;
-    mbedtls_ssl_close_notify(&c->ssl);
+    c->poll_ms = 20;
+    c->abort_cb = NULL;
+    mbedtls_ssl_close_notify(&c->ssl);   /* best effort; bio_send never blocks long */
     mbedtls_ssl_free(&c->ssl);
     c->ssl_ready = 0;
   }

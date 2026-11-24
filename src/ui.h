@@ -1,5 +1,5 @@
-/* GU + intraFont user interface: screens, input, progress, file browser and
- * the PSP's own network dialog. Screen is 480x272; text y is the baseline. */
+/* GU + intraFont user interface: screens, input, pickers and the PSP's own
+ * network dialog. Screen is 480x272; text y is the baseline. */
 #ifndef KDC_UI_H
 #define KDC_UI_H
 
@@ -40,9 +40,13 @@ void ui_init(void);
  * (ui_fill/ui_text/...); the frame is opened and presented by the UI layer.
  * NULL selects a plain startup screen showing the status lines. */
 void ui_set_screen(void (*fn)(void));
+void (*ui_get_screen(void))(void);
 
 /* Render one frame of the current screen. */
 void ui_redraw(void);
+/* Render one frame of `fn` (does not change the current screen). Blocks until
+ * the next vertical blank, so calling it in a loop paces the loop. */
+void ui_draw(void (*fn)(void));
 
 /* Append a status line (and redraw). */
 void ui_msg(const char *fmt, ...);
@@ -53,32 +57,33 @@ int  ui_msg_count(void);
  * refreshes the held mask. */
 unsigned ui_poll(void);
 unsigned ui_held(void);
-int      ui_cancel_held(void);   /* CIRCLE held */
 
 /* ---- drawing primitives (only inside a screen callback) ------------------ */
 void ui_fill(int x, int y, int w, int h, unsigned abgr);
 int  ui_text_width(int bold, const char *s);
 /* Left aligned; text is cut with "..." at max_w pixels (0 = no limit). */
 void ui_text(int x, int y, int max_w, unsigned abgr, int bold, const char *fmt, ...);
+/* Like ui_text, but when too long the START is cut ("...ceived/photo.jpg"):
+ * for paths, where the end matters most. */
+void ui_text_tail(int x, int y, int max_w, unsigned abgr, int bold, const char *fmt, ...);
 void ui_text_right(int x_right, int y, unsigned abgr, int bold, const char *fmt, ...);
 void ui_text_center(int x_center, int y, unsigned abgr, int bold, const char *fmt, ...);
 /* Word-wrapped paragraph; returns the baseline y of the next free line. */
 int  ui_text_wrap(int x, int y, int max_w, int line_h, unsigned abgr, const char *text);
 void ui_header(const char *title, const char *right);
 void ui_footer(const char *hint);
+/* Four signal bars, 16 px high, bottom edge at y_bottom. pct < 0 = unknown. */
+void ui_signal(int x, int y_bottom, int pct);
+/* Colour that goes with a signal strength (UI_COL_DIM when unknown). */
+unsigned ui_signal_color(int pct);
 
 /* ---- one-shot screens ------------------------------------------------------ */
-
-/* Full-screen progress (throttled). */
-void ui_progress(const char *title, const char *name,
-                 unsigned long long done, unsigned long long total);
 
 /* Busy spinner with elapsed time for long computations; safe to call very
  * often (throttled internally). */
 void ui_busy(const char *label);
-/* Same, with a second dim line under the timer (may be NULL). Must be called
- * from the main thread only; a long job belongs on a worker thread while the
- * main thread loops on ui_poll() + ui_busy_ex() + a short sleep. */
+/* Same, with a second dim line under the timer (may be NULL). Main thread
+ * only. */
 void ui_busy_ex(const char *label, const char *sub);
 /* Restarts the elapsed-time counter for a new job. */
 void ui_busy_reset(void);
@@ -88,20 +93,30 @@ void ui_busy_reset(void);
 unsigned ui_wait_button(const char *title, const char *text,
                         const char *hint, unsigned mask);
 
+/* Shows a message with a vertical menu under it (UP/DOWN, X to choose).
+ * Blocks and returns the chosen index; there is no cancel. */
+int ui_choose(const char *title, const char *text,
+              const char *const *items, int count);
+
 /* Shows an error and never returns (HOME exits). */
 void ui_fatal(const char *text) __attribute__((noreturn));
 
-/* List picker. Returns the chosen index, or -1 when cancelled (TRIANGLE). */
+/* List picker. Returns the chosen index, or -1 when cancelled (O/TRIANGLE). */
 int ui_pick_list(const char *title, const char *items, size_t stride, int count);
 
-/* File browser on ms0:/. Returns 1 and fills `out` on selection, 0 when
- * cancelled. */
+/* File browser, starting on the memory stick. Returns 1 and fills `out` on
+ * selection, 0 when cancelled. */
 int ui_pick_file(char *out, size_t out_size);
+/* Folder chooser: browse with X, choose the shown folder with START or the
+ * first entry. `path` is the start folder and receives the choice.
+ * 1 = chosen, 0 = cancelled. */
+int ui_pick_folder(char *path, size_t size);
 
 /* The PSP's own network connection dialog (pick, edit, test and connect to a
- * saved Wi-Fi connection). Offered as an alternative when a profile fails. Returns the dialog result: 0 when the dialog
- * finished normally, non-zero when it was cancelled or failed. The caller
- * must still check that an IP address was obtained. */
+ * saved Wi-Fi connection). Offered as an alternative when a profile fails.
+ * Returns the dialog result: 0 when it finished normally, non-zero when it
+ * was cancelled or failed. The caller must still check that an IP address
+ * was obtained. */
 int ui_net_dialog(void);
 
 #ifdef __cplusplus

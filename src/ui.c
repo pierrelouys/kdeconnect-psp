@@ -9,6 +9,7 @@
 #include <pspiofilemgr.h>
 #include <psputility.h>
 #include <intraFont.h>
+#include "kdc_mem.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -83,6 +84,16 @@ static void frame_present(void)
   sceGuSwapBuffers();
 }
 
+void ui_draw(void (*fn)(void))
+{
+  kdc_mem_poll();
+  if (!g_ready) return;
+  frame_begin();
+  if (fn) fn();
+  frame_finish();
+  frame_present();
+}
+
 /* ---- primitives -------------------------------------------------------------- */
 
 void ui_fill(int x, int y, int w, int h, unsigned abgr)
@@ -111,9 +122,11 @@ int ui_text_width(int bold, const char *s)
 
 static void draw_raw(int bold, int x, int y, unsigned color, const char *s)
 {
-  intraFont *f = font_for(bold);
+  intraFont *f = font_for(bold), *a;
   if (!f) return;
-  intraFontSetStyle(f, FONT_SIZE, color, 0, 0.0f, 0);
+  /* intraFontSetStyle does not reach the alternative fonts, which draw the
+   * glyphs the Latin font lacks: style the whole chain. */
+  for (a = f; a; a = a->altFont) intraFontSetStyle(a, FONT_SIZE, color, 0, 0.0f, 0);
   intraFontPrint(f, (float)x, (float)y, s);
 }
 
@@ -134,11 +147,33 @@ static void fit_text(int bold, char *buf, size_t cap, int max_w)
   buf[0] = 0;
 }
 
+/* Fits src into max_w pixels by cutting its START: "...ceived/photo.jpg". */
+static void fit_tail(int bold, const char *src, char *out, size_t cap, int max_w)
+{
+  size_t i, n = strlen(src);
+  if (max_w <= 0 || ui_text_width(bold, src) <= max_w) {
+    snprintf(out, cap, "%s", src);
+    return;
+  }
+  for (i = 1; i < n; ++i) {
+    if ((((unsigned char)src[i]) & 0xC0) == 0x80) continue;
+    snprintf(out, cap, "...%s", src + i);
+    if (ui_text_width(bold, out) <= max_w) return;
+  }
+  snprintf(out, cap, "...");
+}
+
 static void vtext(int mode, int x, int y, int max_w, unsigned color, int bold,
                   const char *fmt, va_list ap)
 {
   char buf[256];
   vsnprintf(buf, sizeof(buf), fmt, ap);
+  if (mode == 3) {                       /* keep the tail */
+    char cut[256];
+    fit_tail(bold, buf, cut, sizeof(cut), max_w);
+    draw_raw(bold, x, y, color, cut);
+    return;
+  }
   fit_text(bold, buf, sizeof(buf), max_w);
   if (mode == 1) x -= ui_text_width(bold, buf);
   else if (mode == 2) x -= ui_text_width(bold, buf) / 2;
@@ -150,6 +185,14 @@ void ui_text(int x, int y, int max_w, unsigned abgr, int bold, const char *fmt, 
   va_list ap;
   va_start(ap, fmt);
   vtext(0, x, y, max_w, abgr, bold, fmt, ap);
+  va_end(ap);
+}
+
+void ui_text_tail(int x, int y, int max_w, unsigned abgr, int bold, const char *fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  vtext(3, x, y, max_w, abgr, bold, fmt, ap);
   va_end(ap);
 }
 
@@ -215,7 +258,7 @@ void ui_header(const char *title, const char *right)
 {
   ui_fill(0, 0, UI_W, 32, UI_COL_PANEL);
   ui_fill(0, 32, UI_W, 2, UI_COL_ACCENT);
-  ui_text(16, 22, 300, UI_COL_TEXT, 1, "%s", title);
+  ui_text(16, 22, 320, UI_COL_TEXT, 1, "%s", title);
   if (right && right[0]) ui_text_right(UI_W - 16, 22, UI_COL_DIM, 0, "%s", right);
 }
 
@@ -223,6 +266,28 @@ void ui_footer(const char *hint)
 {
   ui_fill(0, 250, UI_W, 22, UI_COL_PANEL);
   if (hint && hint[0]) ui_text(16, 265, UI_W - 32, UI_COL_DIM, 0, "%s", hint);
+}
+
+unsigned ui_signal_color(int pct)
+{
+  if (pct < 0) return UI_COL_DIM;
+  if (pct < 25) return UI_COL_BAD;
+  if (pct < 50) return UI_COL_WARN;
+  return UI_COL_GOOD;
+}
+
+void ui_signal(int x, int y_bottom, int pct)
+{
+  int i, lit = 0;
+  unsigned col = ui_signal_color(pct);
+  if (pct >= 0) {
+    lit = (pct + 12) / 25;           /* 0..4 */
+    if (lit > 4) lit = 4;
+  }
+  for (i = 0; i < 4; ++i) {
+    int h = 4 + i * 4;
+    ui_fill(x + i * 6, y_bottom - h, 4, h, i < lit ? col : 0xFF4A423C);
+  }
 }
 
 /* ---- screens and status lines ------------------------------------------------- */
@@ -237,14 +302,11 @@ static void startup_screen(void)
 }
 
 void ui_set_screen(void (*fn)(void)) { g_screen = fn; }
+void (*ui_get_screen(void))(void) { return g_screen; }
 
 void ui_redraw(void)
 {
-  if (!g_ready) return;
-  frame_begin();
-  if (g_screen) g_screen(); else startup_screen();
-  frame_finish();
-  frame_present();
+  ui_draw(g_screen ? g_screen : startup_screen);
 }
 
 void ui_msg(const char *fmt, ...)
@@ -290,14 +352,6 @@ unsigned ui_poll(void)
 
 unsigned ui_held(void) { return g_cur; }
 
-int ui_cancel_held(void)
-{
-  SceCtrlData pad;
-  UI_EXIT_IF_REQUESTED();
-  sceCtrlPeekBufferPositive(&pad, 1);
-  return (pad.Buttons & PSP_CTRL_CIRCLE) != 0;
-}
-
 /* ---- init ------------------------------------------------------------------------- */
 
 static intraFont *load_font(const char *a, const char *b)
@@ -306,6 +360,35 @@ static intraFont *load_font(const char *a, const char *b)
   if (!f && b) f = intraFontLoad(b, INTRAFONT_CACHE_MED | INTRAFONT_STRING_UTF8);
   kdc_log("font %s = %s", a, f ? "ok" : "failed");
   return f;
+}
+
+/* Non-Latin glyphs come from the other firmware fonts, chained behind the
+ * Latin ones with intraFontSetAltFont: a character the Latin font lacks is
+ * looked up in the next font, and so on. Order: Japanese (kana, kanji), Chinese
+ * (simplified hanzi), Korean. The large cache keeps a screenful of different
+ * CJK characters from glitching. Some custom firmwares ship no kr0.pgf: a font
+ * that does not load is left out of the chain. */
+static void load_script_fonts(void)
+{
+  static const char *const files[] = {
+    "flash0:/font/jpn0.pgf", "flash0:/font/gb3s1518.bwfon", "flash0:/font/kr0.pgf"
+  };
+  intraFont *tail = NULL, *head = NULL;
+  size_t i;
+
+  for (i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+    unsigned int t0 = sceKernelGetSystemTimeLow();
+    intraFont *f = intraFontLoad(files[i], INTRAFONT_CACHE_LARGE | INTRAFONT_STRING_UTF8);
+    kdc_log("font %s = %s (%u ms)", files[i], f ? "ok" : "failed",
+            (sceKernelGetSystemTimeLow() - t0) / 1000U);
+    if (!f) continue;
+    intraFontSetStyle(f, FONT_SIZE, UI_COL_TEXT, 0, 0.0f, 0);
+    if (tail) intraFontSetAltFont(tail, f); else head = f;
+    tail = f;
+  }
+  if (!head) return;
+  if (g_font[0]) intraFontSetAltFont(g_font[0], head);
+  if (g_font[1]) intraFontSetAltFont(g_font[1], head);
 }
 
 void ui_init(void)
@@ -319,54 +402,10 @@ void ui_init(void)
   g_font[1] = load_font("flash0:/font/ltn10.pgf", "flash0:/font/ltn2.pgf");
   g_ready = 1;
   ui_redraw();
+  load_script_fonts();
 }
 
-/* ---- progress / busy -------------------------------------------------------------- */
-
-static void fmt_size(unsigned long long v, char *out, size_t n)
-{
-  if (v >= (1ULL << 20))
-    snprintf(out, n, "%u.%02u MB", (unsigned)(v >> 20),
-             (unsigned)(((v & ((1ULL << 20) - 1)) * 100) >> 20));
-  else if (v >= 1024)
-    snprintf(out, n, "%u KB", (unsigned)(v >> 10));
-  else
-    snprintf(out, n, "%u B", (unsigned)v);
-}
-
-void ui_progress(const char *title, const char *name,
-                 unsigned long long done, unsigned long long total)
-{
-  static unsigned long long t0 = 0, last = 0;
-  unsigned long long now = sceKernelGetSystemTimeWide();
-  unsigned long long el;
-  char a[24], b[24];
-  unsigned pct = 0, rate = 0;
-  int fill;
-
-  UI_EXIT_IF_REQUESTED();
-  if (done == 0) { t0 = now; last = 0; }
-  if (now - last < 100000ULL && done != total) return;
-  last = now;
-
-  if (total) pct = (unsigned)((done * 100ULL) / total);
-  fill = (int)(((unsigned long long)(UI_W - 32) * pct) / 100);
-  el = (now - t0) / 1000ULL; /* ms */
-  if (el > 0) rate = (unsigned)((done * 1000ULL / el) >> 10); /* KB/s */
-  fmt_size(done, a, sizeof(a));
-  fmt_size(total, b, sizeof(b));
-
-  frame_begin();
-  ui_header(title, NULL);
-  ui_text(16, 76, UI_W - 32, UI_COL_TEXT, 0, "%s", name);
-  ui_fill(16, 94, UI_W - 32, 16, UI_COL_PANEL);
-  ui_fill(16, 94, fill, 16, UI_COL_ACCENT);
-  ui_text_center(UI_W / 2, 140, UI_COL_TEXT, 1, "%u%%", pct);
-  ui_text_center(UI_W / 2, 166, UI_COL_DIM, 0, "%s / %s    %u KB/s", a, b, rate);
-  ui_footer("Hold O to cancel");
-  frame_finish();
-  frame_present();
-}
+/* ---- busy ------------------------------------------------------------------------- */
 
 static unsigned long long g_busy_t0 = 0, g_busy_last_call = 0, g_busy_last_draw = 0;
 
@@ -415,37 +454,87 @@ void ui_busy(const char *label)
 
 /* ---- blocking message screens ------------------------------------------------------- */
 
+static const char *g_wb_title, *g_wb_text, *g_wb_hint;
+
+static void wait_button_screen(void)
+{
+  ui_header(g_wb_title, NULL);
+  ui_text_wrap(16, 62, UI_W - 32, LINE_H, UI_COL_TEXT, g_wb_text);
+  ui_footer(g_wb_hint);
+}
+
 unsigned ui_wait_button(const char *title, const char *text,
                         const char *hint, unsigned mask)
 {
+  g_wb_title = title; g_wb_text = text; g_wb_hint = hint;
   ui_poll();
   for (;;) {
     unsigned p = ui_poll() & mask;
     if (p) return p;
-    frame_begin();
-    ui_header(title, NULL);
-    ui_text_wrap(16, 62, UI_W - 32, LINE_H, UI_COL_TEXT, text);
-    ui_footer(hint);
-    frame_finish();
-    frame_present();
+    ui_draw(wait_button_screen);
   }
+}
+
+static const char *g_ch_title, *g_ch_text;
+static const char *const *g_ch_items;
+static int g_ch_count, g_ch_sel;
+
+static void choose_screen(void)
+{
+  int i, y;
+  ui_header(g_ch_title, NULL);
+  y = ui_text_wrap(16, 56, UI_W - 32, LINE_H, UI_COL_TEXT, g_ch_text);
+  y += 10;
+  for (i = 0; i < g_ch_count; ++i) {
+    int base = y + i * 24;
+    int sel = (i == g_ch_sel);
+    if (sel) ui_fill(8, base - 16, UI_W - 16, 23, UI_COL_SEL);
+    ui_text(20, base, UI_W - 40, sel ? UI_COL_ACCENT : UI_COL_TEXT, sel, "%s", g_ch_items[i]);
+  }
+  ui_footer("UP/DOWN select    X choose");
+}
+
+int ui_choose(const char *title, const char *text,
+              const char *const *items, int count)
+{
+  g_ch_title = title; g_ch_text = text; g_ch_items = items;
+  g_ch_count = count; g_ch_sel = 0;
+  ui_poll();
+  for (;;) {
+    unsigned p = ui_poll();
+    if (p & PSP_CTRL_UP)   g_ch_sel = (g_ch_sel + count - 1) % count;
+    if (p & PSP_CTRL_DOWN) g_ch_sel = (g_ch_sel + 1) % count;
+    if (p & PSP_CTRL_CROSS) return g_ch_sel;
+    ui_draw(choose_screen);
+  }
+}
+
+static const char *g_fatal_text;
+
+static void fatal_screen(void)
+{
+  ui_header("KDE Connect", NULL);
+  ui_text(16, 62, 0, UI_COL_BAD, 1, "Cannot continue");
+  ui_text_wrap(16, 88, UI_W - 32, LINE_H, UI_COL_TEXT, g_fatal_text);
+  ui_footer("Press HOME to exit");
 }
 
 void ui_fatal(const char *text)
 {
+  g_fatal_text = text;
   for (;;) {
-    frame_begin();
-    ui_header("KDE Connect", NULL);
-    ui_text(16, 62, 0, UI_COL_BAD, 1, "Cannot continue");
-    ui_text_wrap(16, 88, UI_W - 32, LINE_H, UI_COL_TEXT, text);
-    ui_footer("Press HOME to exit");
-    frame_finish();
-    frame_present();
+    ui_draw(fatal_screen);
     sceKernelDelayThread(50000);
   }
 }
 
 /* ---- the PSP's network dialog -------------------------------------------------------- */
+
+static void netdlg_screen(void)
+{
+  ui_header("Wi-Fi", NULL);
+  ui_text_center(UI_W / 2, 140, UI_COL_DIM, 0, "Choose a network connection");
+}
 
 int ui_net_dialog(void)
 {
@@ -478,8 +567,7 @@ int ui_net_dialog(void)
 
   while (!finished) {
     frame_begin();
-    ui_header("Wi-Fi", NULL);
-    ui_text_center(UI_W / 2, 140, UI_COL_DIM, 0, "Choose a network connection");
+    netdlg_screen();
     frame_finish();
 
     switch (sceUtilityNetconfGetStatus()) {
@@ -511,49 +599,62 @@ int ui_net_dialog(void)
 
 /* ---- list picker ---------------------------------------------------------------------- */
 
+static const char *g_pl_title, *g_pl_items;
+static size_t g_pl_stride;
+static int g_pl_count, g_pl_sel, g_pl_top;
+
+static void pick_list_screen(void)
+{
+  int i;
+  ui_header(g_pl_title, NULL);
+  for (i = g_pl_top; i < g_pl_count && i < g_pl_top + BROWSER_ROWS; ++i) {
+    int base = 58 + (i - g_pl_top) * 16;
+    if (i == g_pl_sel) ui_fill(8, base - 12, UI_W - 16, 16, UI_COL_SEL);
+    ui_text(20, base, UI_W - 40, UI_COL_TEXT, 0, "%s", g_pl_items + (size_t)i * g_pl_stride);
+  }
+  ui_footer("UP/DOWN move    X select    O back");
+}
+
 int ui_pick_list(const char *title, const char *items, size_t stride, int count)
 {
-  int sel = 0, top = 0, i;
   const int rows = BROWSER_ROWS;
   if (count <= 0) return -1;
+  g_pl_title = title; g_pl_items = items; g_pl_stride = stride;
+  g_pl_count = count; g_pl_sel = 0; g_pl_top = 0;
   ui_poll();
   for (;;) {
     unsigned p = ui_poll();
-    if (p & PSP_CTRL_UP) sel = (sel + count - 1) % count;
-    if (p & PSP_CTRL_DOWN) sel = (sel + 1) % count;
-    if (p & PSP_CTRL_CROSS) return sel;
+    if (p & PSP_CTRL_UP) g_pl_sel = (g_pl_sel + count - 1) % count;
+    if (p & PSP_CTRL_DOWN) g_pl_sel = (g_pl_sel + 1) % count;
+    if (p & PSP_CTRL_CROSS) return g_pl_sel;
     if (p & (PSP_CTRL_TRIANGLE | PSP_CTRL_CIRCLE)) return -1;
-    if (sel < top) top = sel;
-    if (sel >= top + rows) top = sel - rows + 1;
-
-    frame_begin();
-    ui_header(title, NULL);
-    for (i = top; i < count && i < top + rows; ++i) {
-      int base = 58 + (i - top) * 16;
-      if (i == sel) ui_fill(8, base - 12, UI_W - 16, 16, UI_COL_SEL);
-      ui_text(20, base, UI_W - 40, UI_COL_TEXT, 0, "%s", items + (size_t)i * stride);
-    }
-    ui_footer("UP/DOWN move    X select    O back");
-    frame_finish();
-    frame_present();
+    if (g_pl_sel < g_pl_top) g_pl_top = g_pl_sel;
+    if (g_pl_sel >= g_pl_top + rows) g_pl_top = g_pl_sel - rows + 1;
+    ui_draw(pick_list_screen);
   }
 }
 
-/* ---- file browser -------------------------------------------------------------------- */
+/* ---- file / folder browser ----------------------------------------------------------- */
 
 typedef struct {
   char name[112];
-  int  dir;
+  int  kind;     /* 0 file, 1 folder, 2 "use this folder" */
 } Entry;
 
 static int entry_cmp(const void *x, const void *y)
 {
   const Entry *a = (const Entry *)x, *b = (const Entry *)y;
-  if (a->dir != b->dir) return b->dir - a->dir;
+  if (a->kind != b->kind) return b->kind - a->kind;
   return strcmp(a->name, b->name);
 }
 
-static int load_dir(const char *path, Entry **out, int *count, int with_up)
+static int is_root(const char *path)
+{
+  const char *c = strchr(path, ':');
+  return c && c[1] == '/' && c[2] == 0;
+}
+
+static int load_dir(const char *path, Entry **out, int *count, int folders_only)
 {
   SceUID d;
   SceIoDirent ent;
@@ -565,24 +666,32 @@ static int load_dir(const char *path, Entry **out, int *count, int with_up)
   d = sceIoDopen(path);
   if (d >= 0) {
     for (;;) {
-      int r;
+      int r, isdir;
       memset(&ent, 0, sizeof(ent));
       r = sceIoDread(d, &ent);
       if (r <= 0) break;
       if (strcmp(ent.d_name, ".") == 0 || strcmp(ent.d_name, "..") == 0) continue;
       if (strlen(ent.d_name) >= sizeof(list[0].name)) continue;
-      if (n >= cap - 1) break;
+      isdir = FIO_S_ISDIR(ent.d_stat.st_mode) ? 1 : 0;
+      if (folders_only && !isdir) continue;
+      if (n >= cap - 2) break;
       strcpy(list[n].name, ent.d_name);
-      list[n].dir = FIO_S_ISDIR(ent.d_stat.st_mode) ? 1 : 0;
+      list[n].kind = isdir;
       n++;
     }
     sceIoDclose(d);
   }
   qsort(list, (size_t)n, sizeof(Entry), entry_cmp);
-  if (with_up) {
+  if (!is_root(path)) {
     memmove(list + 1, list, sizeof(Entry) * (size_t)n);
     strcpy(list[0].name, "..");
-    list[0].dir = 1;
+    list[0].kind = 1;
+    n++;
+  }
+  if (folders_only) {
+    memmove(list + 1, list, sizeof(Entry) * (size_t)n);
+    strcpy(list[0].name, "[ Use this folder ]");
+    list[0].kind = 2;
     n++;
   }
   *out = list;
@@ -593,29 +702,53 @@ static int load_dir(const char *path, Entry **out, int *count, int with_up)
 static void path_up(char *path)
 {
   size_t n = strlen(path);
-  if (n <= 5) return;               /* "ms0:/" */
-  if (path[n - 1] == '/') path[--n] = 0;
-  while (n > 0 && path[n - 1] != '/') n--;
+  if (is_root(path)) return;
+  if (n && path[n - 1] == '/') path[--n] = 0;
+  while (n > 0 && path[n - 1] != '/' && path[n - 1] != ':') n--;
   path[n] = 0;
+  if (n && path[n - 1] == ':') strcat(path, "/");
 }
 
+static const char *g_br_cwd;
+static const Entry *g_br_list;
+static int g_br_count, g_br_sel, g_br_top, g_br_folders;
 
-int ui_pick_file(char *out, size_t out_size)
+static void browser_screen(void)
 {
-  static char cwd[256] = "";
+  int i;
+  ui_header(g_br_folders ? "Choose a folder" : "Send a file", NULL);
+  ui_text_tail(16, 52, 380, UI_COL_ACCENT, 0, "%s", g_br_cwd);
+  if (g_br_count > 0) ui_text_right(UI_W - 16, 52, UI_COL_DIM, 0, "%d/%d", g_br_sel + 1, g_br_count);
+  if (g_br_count == 0) ui_text(16, 74, 0, UI_COL_DIM, 0, "(empty)");
+  for (i = g_br_top; i < g_br_count && i < g_br_top + BROWSER_ROWS; ++i) {
+    int base = 70 + (i - g_br_top) * 16;
+    const Entry *e = &g_br_list[i];
+    if (i == g_br_sel) ui_fill(8, base - 12, UI_W - 16, 16, UI_COL_SEL);
+    if (e->kind == 2) ui_fill(16, base - 9, 13, 9, UI_COL_GOOD);
+    else if (e->kind == 1) ui_fill(16, base - 9, 13, 9, UI_COL_ACCENT);
+    else ui_fill(18, base - 10, 9, 11, UI_COL_DIM);
+    ui_text(38, base, UI_W - 54, e->kind == 2 ? UI_COL_GOOD : UI_COL_TEXT, 0, "%s", e->name);
+  }
+  if (g_br_folders)
+    ui_footer("X open    O up    START use this folder    TRIANGLE cancel");
+  else
+    ui_footer("X open/select    O back    L/R page    TRIANGLE cancel");
+}
+
+static int browse(char *cwd, size_t cwd_size, char *out, size_t out_size, int folders_only)
+{
   Entry *list = NULL;
-  int count = 0, sel = 0, top = 0, i, reload = 1;
+  int count = 0, sel = 0, top = 0, reload = 1;
   const int rows = BROWSER_ROWS;
 
-  if (!cwd[0]) snprintf(cwd, sizeof(cwd), "%s", kdc_storage_root());
   ui_poll();
   for (;;) {
     unsigned p;
     if (reload) {
       free(list);
       list = NULL;
-      if (load_dir(cwd, &list, &count, strlen(cwd) > 5) < 0) return 0;
-      sel = 0;
+      if (load_dir(cwd, &list, &count, folders_only) < 0) return 0;
+      sel = (folders_only && count > 1) ? 1 : 0;
       top = 0;
       reload = 0;
     }
@@ -627,16 +760,26 @@ int ui_pick_file(char *out, size_t out_size)
       if (p & PSP_CTRL_RTRIGGER) { sel += rows; if (sel >= count) sel = count - 1; }
     }
     if (p & PSP_CTRL_TRIANGLE) { free(list); return 0; }
+    if (folders_only && (p & PSP_CTRL_START)) {
+      snprintf(out, out_size, "%s", cwd);
+      free(list);
+      return 1;
+    }
     if (p & PSP_CTRL_CIRCLE) {
-      if (strlen(cwd) > 5) { path_up(cwd); reload = 1; continue; }
+      if (!is_root(cwd)) { path_up(cwd); reload = 1; continue; }
       free(list);
       return 0;
     }
     if ((p & PSP_CTRL_CROSS) && count > 0) {
       Entry *e = &list[sel];
-      if (e->dir) {
+      if (e->kind == 2) {
+        snprintf(out, out_size, "%s", cwd);
+        free(list);
+        return 1;
+      }
+      if (e->kind == 1) {
         if (strcmp(e->name, "..") == 0) path_up(cwd);
-        else if (strlen(cwd) + strlen(e->name) + 2 < sizeof(cwd)) {
+        else if (strlen(cwd) + strlen(e->name) + 2 < cwd_size) {
           strcat(cwd, e->name);
           strcat(cwd, "/");
         }
@@ -652,20 +795,26 @@ int ui_pick_file(char *out, size_t out_size)
     if (sel < top) top = sel;
     if (sel >= top + rows) top = sel - rows + 1;
 
-    frame_begin();
-    ui_header("Send a file", NULL);
-    ui_text(16, 52, 380, UI_COL_ACCENT, 0, "%s", cwd);
-    if (count > 0) ui_text_right(UI_W - 16, 52, UI_COL_DIM, 0, "%d/%d", sel + 1, count);
-    if (count == 0) ui_text(16, 74, 0, UI_COL_DIM, 0, "(empty)");
-    for (i = top; i < count && i < top + rows; ++i) {
-      int base = 70 + (i - top) * 16;
-      if (i == sel) ui_fill(8, base - 12, UI_W - 16, 16, UI_COL_SEL);
-      if (list[i].dir) ui_fill(16, base - 9, 13, 9, UI_COL_ACCENT);
-      else ui_fill(18, base - 10, 9, 11, UI_COL_DIM);
-      ui_text(38, base, UI_W - 54, UI_COL_TEXT, 0, "%s", list[i].name);
-    }
-    ui_footer("X open/select    O back    L/R page    TRIANGLE cancel");
-    frame_finish();
-    frame_present();
+    g_br_cwd = cwd; g_br_list = list; g_br_count = count;
+    g_br_sel = sel; g_br_top = top; g_br_folders = folders_only;
+    ui_draw(browser_screen);
   }
+}
+
+int ui_pick_file(char *out, size_t out_size)
+{
+  static char cwd[256] = "";
+  if (!cwd[0]) snprintf(cwd, sizeof(cwd), "%s", kdc_storage_root());
+  return browse(cwd, sizeof(cwd), out, out_size, 0);
+}
+
+int ui_pick_folder(char *path, size_t size)
+{
+  char cwd[256];
+  SceUID d;
+  snprintf(cwd, sizeof(cwd), "%s", path);
+  if (cwd[0] && cwd[strlen(cwd) - 1] != '/' && strlen(cwd) + 1 < sizeof(cwd)) strcat(cwd, "/");
+  d = sceIoDopen(cwd);
+  if (d < 0) snprintf(cwd, sizeof(cwd), "%s", kdc_storage_root()); else sceIoDclose(d);
+  return browse(cwd, sizeof(cwd), path, size, 1);
 }

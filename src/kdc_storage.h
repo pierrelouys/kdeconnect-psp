@@ -1,7 +1,9 @@
-/* Where received files go. Everything is accepted; files the PSP can show
- * itself are put where the XMB looks for them, everything else goes into a
- * separate folder next to the app. The memory stick device (ms0: on most
- * models, ef0: on a PSP Go) is taken from where the app was started. */
+/* Where received files go. Everything is accepted. Pictures and MP4 videos
+ * can be put where the XMB looks for them (PICTURE/ and VIDEO/ at the root of
+ * the memory stick); everything else, and those too when sorting is switched
+ * off in Settings, goes into the save folder chosen in Settings (default:
+ * "received" next to the app). The memory stick device (ms0: on most models,
+ * ef0: on a PSP Go) is taken from where the app was started. */
 #ifndef KDC_STORAGE_H
 #define KDC_STORAGE_H
 
@@ -17,14 +19,21 @@ typedef enum {
 extern "C" {
 #endif
 
-/* Detects the storage device. Call once at startup (after the log). */
+/* Detects the storage device. Idempotent; called on demand as well. */
 void kdc_storage_init(void);
 
 /* "ms0:/" or "ef0:/". */
 const char *kdc_storage_root(void);
 
+/* Default save folder ("received" next to the app), no trailing slash. */
+const char *kdc_storage_default_dir(void);
+
 /* Chooses the folder kind from the file name's extension. Never rejects. */
 kdc_kind kdc_kind_of(const char *filename);
+
+/* Setting "sortmedia" (default on): pictures and videos go to PICTURE/ and
+ * VIDEO/ instead of the save folder. */
+int  kdc_storage_sort_enabled(void);
 
 /* Folder path for a kind, no trailing slash; nothing is created. */
 void kdc_storage_path(kdc_kind k, char *out, size_t n);

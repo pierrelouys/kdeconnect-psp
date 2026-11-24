@@ -75,6 +75,7 @@ void kdc_link_close(kdc_link *l);
 /* 1 = a non-pairing packet was returned in *out (caller deletes it),
  * 0 = nothing, <0 = link is down. */
 int  kdc_link_poll(kdc_link *l, cJSON **out);
+int  kdc_link_poll_wait(kdc_link *l, cJSON **out, int wait_ms);
 
 /* Builds {id,type,body:{}}; *body_out points into the returned object. */
 cJSON *kdc_packet_new(const char *type, cJSON **body_out);

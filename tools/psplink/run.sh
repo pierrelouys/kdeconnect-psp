@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build kdeconnect-psp as a PSPLink-loadable PRX (plus the standalone EBOOT),
-# stage everything on host0:/, and launch the PRX through PSPLink.
+# Build kdeconnect-psp once (the sources are compiled a single time; the PRX and
+# the standalone EBOOT are two links of the same objects), stage everything via
+# tools/stage-dist.sh, and launch the PRX through PSPLink.
 #
 #   tools/psplink/run.sh               build, stage, launch
 #   tools/psplink/run.sh --build-only  build and stage only
@@ -14,8 +15,7 @@ MODE="${1:---push}"
 PORT="${PSPLINK_PORT:-10000}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
 HOST_DIR="${PSPLINK_HOST_DIR:-$ROOT/dist/psplink}"
-BUILD_DIR="$ROOT/build-psplink"
-STANDALONE_BUILD_DIR="$ROOT/build-standalone"
+BUILD_DIR="$ROOT/build"
 
 say()  { printf '\033[1;34m[psplink]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*" >&2; }
@@ -59,40 +59,14 @@ for tool in cmake psp-gcc psp-prxgen psp-build-exports psp-fixup-imports mksfoex
   command -v "$tool" >/dev/null 2>&1 || die "$tool not found. Check PSPDEV=$PSPDEV and PATH."
 done
 
-say "Configuring and building the PSPLink PRX (-j$JOBS)"
-rm -rf "$BUILD_DIR" "$STANDALONE_BUILD_DIR"
-cmake -S "$ROOT" -B "$BUILD_DIR" \
-  -DCMAKE_TOOLCHAIN_FILE="$PSPDEV/psp/share/pspdev.cmake" -DBUILD_PSPLINK=ON
+say "Configuring and building (-j$JOBS): one compile, PRX and EBOOT linked from the same objects"
+cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_TOOLCHAIN_FILE="$PSPDEV/psp/share/pspdev.cmake"
 cmake --build "$BUILD_DIR" --parallel "$JOBS"
 
-APP_PRX="$(find "$BUILD_DIR" -maxdepth 2 -type f -name '*.prx' ! -name 'kcall.prx' -print -quit)"
-APP_ELF="$(find "$BUILD_DIR" -maxdepth 2 -type f \( -name '*.elf' -o -name "$APP" \) -print -quit)"
-[[ -n "$APP_PRX" && -s "$APP_PRX" ]] || die "App PRX not found under $BUILD_DIR."
-
-say "Configuring and building the standalone EBOOT.PBP (-j$JOBS)"
-cmake -S "$ROOT" -B "$STANDALONE_BUILD_DIR" \
-  -DCMAKE_TOOLCHAIN_FILE="$PSPDEV/psp/share/pspdev.cmake"
-cmake --build "$STANDALONE_BUILD_DIR" --parallel "$JOBS"
-APP_PBP="$(find "$STANDALONE_BUILD_DIR" -maxdepth 2 -type f -name 'EBOOT.PBP' -print -quit)"
-[[ -n "$APP_PBP" && -s "$APP_PBP" ]] || die "Standalone EBOOT.PBP not found under $STANDALONE_BUILD_DIR."
-
-# host0:/ is the usbhostfs working directory. Runtime files (device key and
-# certificate, paired/, received/, settings.txt) are kept across launches;
-# only build artifacts are replaced. The app writes its embedded kcall.prx here.
-mkdir -p "$HOST_DIR"
-rm -f "$HOST_DIR/$APP.prx" "$HOST_DIR/$APP.elf" "$HOST_DIR/EBOOT.PBP"
-cp "$APP_PRX" "$HOST_DIR/$APP.prx"
-[[ -n "$APP_ELF" && -s "$APP_ELF" ]] && cp "$APP_ELF" "$HOST_DIR/$APP.elf"
-cp "$APP_PBP" "$HOST_DIR/EBOOT.PBP"
-
-MEMSTICK_GAME_DIR="$ROOT/dist/memstick/PSP/GAME/KDECONNECT"
-rm -rf "$MEMSTICK_GAME_DIR"
-mkdir -p "$MEMSTICK_GAME_DIR"
-cp "$APP_PBP" "$MEMSTICK_GAME_DIR/EBOOT.PBP"
+PSPLINK_HOST_DIR="$HOST_DIR" "$SCRIPT_DIR/../stage-dist.sh" "$BUILD_DIR"
 
 say "Staged host0:/ files in $HOST_DIR"
 ls -lh "$HOST_DIR"
-say "Standalone Memory Stick copy: $MEMSTICK_GAME_DIR/EBOOT.PBP"
 if [[ "$MODE" == "--build-only" ]]; then
   say "Build-only requested."
   exit 0

@@ -147,7 +147,6 @@ int kdc_node_start(const char *id, const char *name,
   g_tcp = kdc_sock_tcp_listen(KDC_PORT_FIRST, KDC_PORT_LAST, &g_tcp_port);
   if (g_tcp < 0) return -1;
   memset(&g_stats, 0, sizeof(g_stats));
-  g_stats.last_send_rc = 0;
   g_udp = kdc_sock_udp(KDC_PORT_FIRST); /* may fail; TCP side still works */
   g_stats.udp_open = g_udp >= 0;
   if (g_udp < 0) kdc_log("udp bind on %d failed (%d): discovery by broadcast will not work", KDC_PORT_FIRST, g_udp);
@@ -314,7 +313,7 @@ int kdc_link_connect_out(kdc_link *l, const kdc_peer_info *peer, const char *ip)
   char *line;
   int fd;
 
-  fd = kdc_sock_tcp_connect(ip, peer->tcp_port, 6000);
+  fd = kdc_sock_tcp_connect(ip, peer->tcp_port, 6000, NULL, NULL);
   kdc_log("tcp connect %s:%d = %d", ip, peer->tcp_port, fd);
   if (fd < 0) return -1;
   line = identity_line(0, &n);
@@ -486,6 +485,11 @@ void kdc_link_unpair(kdc_link *l)
 
 int kdc_link_poll(kdc_link *l, cJSON **out)
 {
+  return kdc_link_poll_wait(l, out, 30);
+}
+
+int kdc_link_poll_wait(kdc_link *l, cJSON **out, int wait_ms)
+{
   char *line = NULL;
   cJSON *root, *type;
   int rc;
@@ -499,7 +503,7 @@ int kdc_link_poll(kdc_link *l, cJSON **out)
     ui_msg("Pairing timed out");
   }
 
-  rc = read_line(l, 30, &line);
+  rc = read_line(l, wait_ms, &line);
   if (rc <= 0) return rc;
 
   root = cJSON_Parse(line);

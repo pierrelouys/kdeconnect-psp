@@ -3,6 +3,8 @@
 #include "kdc_net.h"
 #include "kdc_store.h"
 #include "kdc_storage.h"
+#include "kdc_xfer.h"
+#include "kdc_wr.h"
 #include "ui.h"
 #include "kdc_log.h"
 
@@ -18,6 +20,9 @@
 #define TLS_MS           20000
 #define IDLE_LIMIT_MS    30000
 #define WAIT_PEER_MS     60000
+#define ASK_MS           60000
+#define MAX_PENDING      16
+#define WRITE_RING       (256 * 1024)   /* memory stick write-behind ring */
 
 static unsigned long long mono_ms(void)
 {
@@ -38,8 +43,35 @@ static void sanitize_name(const char *in, char *out, size_t n)
     if (c < 32 || strchr("<>:\"|?*", c)) c = '_';
     out[o++] = (char)c;
   }
+  if (*base && ((unsigned char)*base & 0xC0) == 0x80) {
+    /* stopped inside a multi-byte character: drop the part already copied */
+    while (o > 0 && ((unsigned char)out[o - 1] & 0xC0) == 0x80) o--;
+    if (o > 0) o--;
+  }
   out[o] = 0;
   if (o == 0) strcpy(out, "file.bin");
+}
+
+/* Packets that arrive on the control link while a transfer is running (for
+ * example the next file of a multi-file share) are kept and handled after. */
+static cJSON *g_pending[MAX_PENDING];
+static int g_pending_n = 0;
+
+static void keep_packet(cJSON *pkt)
+{
+  if (g_pending_n < MAX_PENDING) g_pending[g_pending_n++] = pkt;
+  else cJSON_Delete(pkt);
+}
+
+cJSON *kdc_share_pop_pending(void)
+{
+  cJSON *p;
+  int i;
+  if (g_pending_n == 0) return NULL;
+  p = g_pending[0];
+  for (i = 1; i < g_pending_n; ++i) g_pending[i - 1] = g_pending[i];
+  g_pending_n--;
+  return p;
 }
 
 static void unique_path(const char *dir, const char *name, char *out, size_t n)
@@ -48,9 +80,12 @@ static void unique_path(const char *dir, const char *name, char *out, size_t n)
   size_t base_len = (dot && dot != name) ? (size_t)(dot - name) : strlen(name);
   const char *ext = (dot && dot != name) ? dot : "";
   int i = 1;
-  snprintf(out, n, "%s/%s", dir, name);
+  kdc_path_join(dir, name, out, n);
+  if (kdc_setting_int("overwrite", 0)) return;      /* "replace existing" */
   while (kdc_file_exists(out) && i < 1000) {
-    snprintf(out, n, "%s/%.*s_%d%s", dir, (int)base_len, name, i, ext);
+    char alt[140];
+    snprintf(alt, sizeof(alt), "%.*s_%d%s", (int)base_len, name, i, ext);
+    kdc_path_join(dir, alt, out, n);
     i++;
   }
 }
@@ -72,20 +107,34 @@ static int same_cert(kdc_conn *c, const kdc_link *l)
 
 /* ---- receive ---------------------------------------------------------------- */
 
+static const char *const RECV_PHASES[] = {
+  "Offer received",
+  "Accept file",
+  "Create file",
+  "Open data connection",
+  "Secure channel (TLS)",
+  "Verify device certificate",
+  "Receive data",
+  "Check size and save",
+};
+enum { R_OFFER, R_ACCEPT, R_CREATE, R_CONNECT, R_TLS, R_CERT, R_DATA, R_SAVE };
+
 static int receive_payload(kdc_link *l, const char *wire_name,
                            unsigned long long size, int port)
 {
-  char name[128], path[320], dir[200], err[80];
+  char name[128], path[320], dir[200], err[80], msg[100], info[48];
   kdc_kind kind;
   kdc_conn c;
+  kdc_xfer x;
   SceUID out = -1;
+  kdc_wr *wr = NULL;
   unsigned char *buf = NULL;
   unsigned long long got = 0, last_data;
-  int fd, rc, ok = 0, cancelled = 0;
+  int fd = -1, rc, ok = 0;
 
   sanitize_name(wire_name, name, sizeof(name));
-  /* Pictures and MP4 videos go where the PSP finds them; everything else
-   * (any type at all) goes to the separate folder next to the app. */
+  /* Pictures and MP4 videos go where the PSP finds them (unless sorting is
+   * off in Settings); everything else, of any type, goes to the save folder. */
   kind = kdc_kind_of(name);
   if (kdc_storage_dir(kind, dir, sizeof(dir)) != 0) {
     kind = KDC_KIND_OTHER;
@@ -93,65 +142,137 @@ static int receive_payload(kdc_link *l, const char *wire_name,
   }
   unique_path(dir, name, path, sizeof(path));
   kdc_conn_init(&c);
+  msg[0] = 0;
 
-  ui_msg("Receiving %.44s", name);
+  xfer_start(&x, l, 0, name, size, path, RECV_PHASES, 8);
+  x.on_packet = keep_packet;
+  kdc_conn_set_abort(&c, xfer_abort_cb, &x);
+  {
+    char first[260];
+    kdc_path_join(dir, name, first, sizeof(first));
+    if (strcmp(first, path) != 0)
+      xfer_note(&x, "A file with this name exists: saving under a new name");
+    else if (kind != KDC_KIND_OTHER && kdc_storage_sort_enabled())
+      xfer_note(&x, "%s are saved where the PSP shows them",
+                kind == KDC_KIND_PICTURE ? "Pictures" : "Videos");
+  }
+  snprintf(info, sizeof(info), "data port %d", port);
+  xfer_phase(&x, R_OFFER, info);
+
+  /* Accept: automatic or ask. */
+  if (kdc_setting_int("confirm", 0)) {
+    int a;
+    xfer_phase(&x, R_ACCEPT, "asking");
+    a = xfer_ask(&x, "Accept this file?  X = yes  O = no", ASK_MS);
+    if (a != 1) {
+      if (a == 0) snprintf(msg, sizeof(msg), "You rejected the file");
+      else if (!x.reason) snprintf(msg, sizeof(msg), "No answer: file not accepted");
+      goto finish;
+    }
+    xfer_phase(&x, R_ACCEPT, "accepted by you");
+  } else {
+    xfer_phase(&x, R_ACCEPT, "automatic (see Settings)");
+  }
+
+  xfer_phase(&x, R_CREATE, NULL);
   out = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-  if (out < 0) { ui_msg("Cannot create %.40s", path); return -1; }
-
-  if (size == 0) { sceIoClose(out); ui_msg("Received empty file %.40s", name); ui_msg("Saved in %.64s", dir); return 0; }
-
+  if (out < 0) {
+    snprintf(msg, sizeof(msg), "Cannot create file (0x%08X): check the save folder", (unsigned)out);
+    goto finish;
+  }
+  if (size == 0) { ok = 1; goto finish; }
   buf = (unsigned char *)malloc(CHUNK);
-  if (!buf) goto fail;
+  if (!buf) { snprintf(msg, sizeof(msg), "Out of memory"); goto finish; }
 
-  fd = kdc_sock_tcp_connect(l->ip, port, CONNECT_MS);
+  xfer_phase(&x, R_CONNECT, NULL);
+  xfer_status(&x, "Connecting to %s port %d", l->ip, port);
+  fd = kdc_sock_tcp_connect_payload(l->ip, port, CONNECT_MS, xfer_abort_cb, &x);
   kdc_log("payload connect %s:%d = %d (size %llu)", l->ip, port, fd, size);
-  if (fd < 0) { ui_msg("Could not open data connection"); goto fail; }
+  if (fd < 0) {
+    if (!x.reason) snprintf(msg, sizeof(msg), "Could not open the data connection to %s:%d", l->ip, port);
+    goto finish;
+  }
+
   /* Payload channel: we opened the TCP connection, so we are the TLS client. */
+  xfer_phase(&x, R_TLS, NULL);
+  xfer_status(&x, "TLS handshake (we are the client)");
   rc = kdc_conn_handshake(&c, fd, 0, TLS_MS);
+  fd = -1;                       /* owned by c from here on */
   if (rc != 0) {
     if (rc == -1) strcpy(err, "timeout"); else kdc_tls_errstr(rc, err, sizeof(err));
     kdc_log("data TLS (client) failed: %d", rc);
-    ui_msg("Data TLS failed: %.50s", err);
-    goto fail;
+    if (!x.reason) snprintf(msg, sizeof(msg), "TLS failed: %.70s", err);
+    goto finish;
   }
-  if (!same_cert(&c, l)) { ui_msg("Data connection certificate mismatch"); goto fail; }
+  xfer_phase(&x, R_CERT, NULL);
+  if (!same_cert(&c, l)) { snprintf(msg, sizeof(msg), "Data connection certificate does not match the paired device"); goto finish; }
 
-  ui_progress("Receiving", name, 0, size);
+  xfer_phase(&x, R_DATA, NULL);
+  xfer_status(&x, "Receiving...");
+  /* A second thread writes to the memory stick while this one keeps reading
+   * and decrypting. If the ring cannot be had, writes are done in place. */
+  wr = kdc_wr_open(out, WRITE_RING);
   last_data = mono_ms();
   while (got < size) {
     size_t want = (size - got > CHUNK) ? CHUNK : (size_t)(size - got);
-    int r = kdc_conn_read(&c, buf, want, 200);
+    int r;
+    if (xfer_service(&x)) break;
+    r = kdc_conn_read(&c, buf, want, 100);
     if (r > 0) {
-      if (sceIoWrite(out, buf, (unsigned int)r) != r) {
-        ui_msg("Write failed (memory stick full?)");
-        goto fail;
+      if (wr) {
+        int w = kdc_wr_put(wr, buf, (size_t)r, xfer_abort_cb, &x);
+        if (w == -2) break;                       /* stopped: x.reason is set */
+        if (w < 0) {
+          snprintf(msg, sizeof(msg), "Write failed (memory stick full or removed?)");
+          break;
+        }
+      } else if (sceIoWrite(out, buf, (unsigned int)r) != r) {
+        snprintf(msg, sizeof(msg), "Write failed (memory stick full or removed?)");
+        break;
       }
       got += (unsigned long long)r;
       last_data = mono_ms();
-      ui_progress("Receiving", name, got, size);
+      xfer_progress(&x, got);
     } else if (r < 0) {
       break;
     } else if (mono_ms() - last_data > IDLE_LIMIT_MS) {
+      snprintf(msg, sizeof(msg), "Device stopped sending for %d s", IDLE_LIMIT_MS / 1000);
       break;
     }
-    if (ui_cancel_held()) { cancelled = 1; break; }
   }
-  ok = (got == size);
-  if (!ok) {
-    if (cancelled) ui_msg("Cancelled"); else ui_msg("Transfer incomplete (%u of %u bytes)",
-                                                    (unsigned)got, (unsigned)size);
+  xfer_progress(&x, got);
+  if (got == size) {
+    xfer_phase(&x, R_SAVE, wr ? "writing the last data" : NULL);
+    ok = 1;
+    if (wr) {
+      int w = kdc_wr_finish(wr, xfer_abort_cb, &x);
+      if (w != 0) {
+        ok = 0;
+        if (w == -1) snprintf(msg, sizeof(msg), "Write failed (memory stick full or removed?)");
+      }
+    }
+  } else if (!x.reason && !msg[0]) {
+    snprintf(msg, sizeof(msg), "Connection closed early: got %u of %u bytes", (unsigned)got, (unsigned)size);
   }
 
-fail:
+finish:
   kdc_conn_close(&c);
+  if (fd >= 0) kdc_sock_close(fd);
+  kdc_wr_close(wr);               /* before the file is closed */
   if (out >= 0) sceIoClose(out);
   free(buf);
+  if (!ok && out >= 0) sceIoRemove(path);       /* never keep a partial file */
   if (ok) {
-    ui_msg("Received %.40s (%u KB)", name, (unsigned)(size >> 10));
-    ui_msg("Saved in %.64s", dir);
-  } else {
-    sceIoRemove(path);
+    char sz[24];
+    snprintf(sz, sizeof(sz), "%u KB", (unsigned)((size + 1023) >> 10));
+    snprintf(msg, sizeof(msg), "Saved %s: %.60s", sz, path);
+    xfer_note(&x, "Saved in %.60s", dir);
+  } else if (out >= 0 || x.reason) {
+    if (msg[0] == 0 && !x.reason) snprintf(msg, sizeof(msg), "Failed");
+    xfer_note(&x, "Partial file removed");
   }
+  xfer_finish(&x, ok, msg);
+  ui_msg("%s %.40s", ok ? "Received" : "Receive failed:", name);
   return ok ? 0 : -1;
 }
 
@@ -204,82 +325,128 @@ void kdc_share_handle(kdc_link *l, cJSON *pkt)
 
 /* ---- send ------------------------------------------------------------------- */
 
+static const char *const SEND_PHASES[] = {
+  "Read file",
+  "Open data port",
+  "Send offer to device",
+  "Wait for device to accept",
+  "Secure channel (TLS)",
+  "Verify device certificate",
+  "Send data",
+  "Flush and close",
+};
+enum { S_READ, S_PORT, S_OFFER, S_WAIT, S_TLS, S_CERT, S_DATA, S_CLOSE };
+
 int kdc_share_send_file(kdc_link *l, const char *path)
 {
   SceIoStat st;
   SceUID in = -1;
   kdc_conn c;
+  kdc_xfer x;
   unsigned char *buf = NULL;
-  unsigned long long size, sent = 0, t0;
+  unsigned long long size = 0, sent = 0, t0;
   const char *name = base_of(path);
-  char peer_ip[16], err[80];
+  char peer_ip[16], err[80], msg[100], info[48];
   int lfd = -1, port = 0, fd = -1, rc, ok = 0;
-  cJSON *body = NULL, *root, *info;
+  cJSON *body = NULL, *root, *info_obj;
 
   if (!l->up || l->pair != KDC_PAIRED) { ui_msg("Pair with the device first"); return -1; }
-  if (sceIoGetstat(path, &st) < 0) { ui_msg("Cannot read %.40s", name); return -1; }
-  size = (unsigned long long)st.st_size;
-  in = sceIoOpen(path, PSP_O_RDONLY, 0);
-  if (in < 0) { ui_msg("Cannot open %.40s", name); return -1; }
+  if (sceIoGetstat(path, &st) >= 0) size = (unsigned long long)st.st_size;
 
   kdc_conn_init(&c);
-  buf = (unsigned char *)malloc(CHUNK);
-  lfd = kdc_sock_tcp_listen(KDC_PAYLOAD_FIRST, KDC_PAYLOAD_LAST, &port);
-  if (!buf || lfd < 0) { ui_msg("No free data port"); goto done; }
+  msg[0] = 0;
+  xfer_start(&x, l, 1, name, size, path, SEND_PHASES, 8);
+  x.on_packet = keep_packet;
+  kdc_conn_set_abort(&c, xfer_abort_cb, &x);
+  xfer_note(&x, "%.20s chooses where the file is stored", l->peer.name);
 
+  xfer_phase(&x, S_READ, NULL);
+  if (sceIoGetstat(path, &st) < 0) { snprintf(msg, sizeof(msg), "Cannot read file information"); goto done; }
+  in = sceIoOpen(path, PSP_O_RDONLY, 0);
+  if (in < 0) { snprintf(msg, sizeof(msg), "Cannot open the file (0x%08X)", (unsigned)in); goto done; }
+  buf = (unsigned char *)malloc(CHUNK);
+  if (!buf) { snprintf(msg, sizeof(msg), "Out of memory"); goto done; }
+
+  xfer_phase(&x, S_PORT, NULL);
+  lfd = kdc_sock_tcp_listen(KDC_PAYLOAD_FIRST, KDC_PAYLOAD_LAST, &port);
+  if (lfd < 0) { snprintf(msg, sizeof(msg), "No free data port in %d-%d", KDC_PAYLOAD_FIRST, KDC_PAYLOAD_LAST); goto done; }
+  snprintf(info, sizeof(info), "listening on %d", port);
+  xfer_phase(&x, S_PORT, info);
+
+  xfer_phase(&x, S_OFFER, NULL);
   root = kdc_packet_new("kdeconnect.share.request", &body);
-  info = cJSON_CreateObject();
-  if (!root || !info) { cJSON_Delete(root); cJSON_Delete(info); goto done; }
+  info_obj = cJSON_CreateObject();
+  if (!root || !info_obj) { cJSON_Delete(root); cJSON_Delete(info_obj); snprintf(msg, sizeof(msg), "Out of memory"); goto done; }
   cJSON_AddStringToObject(body, "filename", name);
   cJSON_AddNumberToObject(body, "numberOfFiles", 1);
   cJSON_AddNumberToObject(body, "totalPayloadSize", (double)size);
   cJSON_AddNumberToObject(root, "payloadSize", (double)size);
-  cJSON_AddNumberToObject(info, "port", port);
-  cJSON_AddItemToObject(root, "payloadTransferInfo", info);
-  if (kdc_link_send(l, root) != 0) { ui_msg("Link write failed"); goto done; }
-  ui_msg("Offering %.40s, waiting for the device...", name);
+  cJSON_AddNumberToObject(info_obj, "port", port);
+  cJSON_AddItemToObject(root, "payloadTransferInfo", info_obj);
+  if (kdc_link_send(l, root) != 0) { snprintf(msg, sizeof(msg), "Could not send the offer: link write failed"); goto done; }
 
   /* Wait for the peer to connect to our data port. */
+  xfer_phase(&x, S_WAIT, NULL);
+  xfer_status(&x, "Waiting for %.30s to connect (up to %d s)", l->peer.name, WAIT_PEER_MS / 1000);
   t0 = mono_ms();
   for (;;) {
-    int w = kdc_sock_wait_read(lfd, 200);
+    int w;
+    if (xfer_service(&x)) goto done;
+    w = kdc_sock_wait_read(lfd, 100);
     if (w > 0) {
       fd = kdc_sock_accept(lfd, peer_ip);
-      if (fd >= 0 && strcmp(peer_ip, l->ip) == 0) break;
+      if (fd >= 0 && strcmp(peer_ip, l->ip) == 0) { kdc_sock_payload_buffers(fd, 0); break; }
       kdc_sock_close(fd);
       fd = -1;
     }
-    if (ui_cancel_held()) { ui_msg("Cancelled"); goto done; }
-    if (mono_ms() - t0 > WAIT_PEER_MS) { ui_msg("Device did not accept the file"); goto done; }
+    if (mono_ms() - t0 > WAIT_PEER_MS) { snprintf(msg, sizeof(msg), "%.30s did not accept the file in time", l->peer.name); goto done; }
   }
 
   /* Payload channel: the peer opened the TCP connection, we are TLS server. */
+  xfer_phase(&x, S_TLS, NULL);
+  xfer_status(&x, "TLS handshake (we are the server)");
   rc = kdc_conn_handshake(&c, fd, 1, TLS_MS);
+  fd = -1;                       /* owned by c from here on */
   if (rc != 0) {
     if (rc == -1) strcpy(err, "timeout"); else kdc_tls_errstr(rc, err, sizeof(err));
     kdc_log("data TLS (server) failed: %d", rc);
-    ui_msg("Data TLS failed: %.50s", err);
+    if (!x.reason) snprintf(msg, sizeof(msg), "TLS failed: %.70s", err);
     goto done;
   }
-  if (!same_cert(&c, l)) { ui_msg("Data connection certificate mismatch"); goto done; }
+  xfer_phase(&x, S_CERT, NULL);
+  if (!same_cert(&c, l)) { snprintf(msg, sizeof(msg), "Data connection certificate does not match the paired device"); goto done; }
 
-  ui_progress("Sending", name, 0, size);
+  xfer_phase(&x, S_DATA, NULL);
+  xfer_status(&x, "Sending...");
   while (sent < size) {
     size_t want = (size - sent > CHUNK) ? CHUNK : (size_t)(size - sent);
-    int r = sceIoRead(in, buf, (unsigned int)want);
-    if (r <= 0) { ui_msg("Read error on %.40s", name); break; }
-    if (kdc_conn_write(&c, buf, (size_t)r) < 0) { ui_msg("Connection lost while sending"); break; }
+    int r;
+    if (xfer_service(&x)) break;
+    r = sceIoRead(in, buf, (unsigned int)want);
+    if (r <= 0) { snprintf(msg, sizeof(msg), "Read error on the file"); break; }
+    r = kdc_conn_write(&c, buf, (size_t)r);
+    if (r < 0) {
+      if (!x.reason) snprintf(msg, sizeof(msg), "Connection lost while sending (device stopped reading)");
+      break;
+    }
     sent += (unsigned long long)r;
-    ui_progress("Sending", name, sent, size);
-    if (ui_cancel_held()) { ui_msg("Cancelled"); break; }
+    xfer_progress(&x, sent);
   }
-  ok = (sent == size);
+  xfer_progress(&x, sent);
+  if (sent == size && !x.reason) {
+    xfer_phase(&x, S_CLOSE, NULL);
+    ok = 1;
+  }
 
 done:
   kdc_conn_close(&c);          /* also closes the accepted fd */
+  if (fd >= 0) kdc_sock_close(fd);
   kdc_sock_close(lfd);
   if (in >= 0) sceIoClose(in);
   free(buf);
-  if (ok) ui_msg("Sent %.40s (%u KB)", name, (unsigned)(size >> 10));
+  if (ok) snprintf(msg, sizeof(msg), "Sent %u KB to %.40s", (unsigned)((size + 1023) >> 10), l->peer.name);
+  else if (!x.reason && !msg[0]) snprintf(msg, sizeof(msg), "Failed");
+  xfer_finish(&x, ok, msg);
+  ui_msg("%s %.40s", ok ? "Sent" : "Send failed:", name);
   return ok ? 0 : -1;
 }

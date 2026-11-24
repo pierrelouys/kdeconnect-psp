@@ -1,0 +1,430 @@
+#include "kdc_tls.h"
+
+#include "kdc_net.h"
+#include "kdc_store.h"
+#include "kirk-trng.h"
+
+#include <pspkernel.h>
+
+#include "mbedtls/entropy.h"
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/pk.h"
+#include "mbedtls/ecp.h"
+#include "mbedtls/ecdsa.h"
+#include "mbedtls/bignum.h"
+#include "mbedtls/x509_crt.h"
+#include "mbedtls/oid.h"
+#include "mbedtls/net_sockets.h"
+#include "mbedtls/error.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+
+#define KEY_PATH  KDC_BASE "device.key.pem"
+#define CRT_PATH  KDC_BASE "device.crt.pem"
+
+static mbedtls_entropy_context  g_entropy;
+static mbedtls_ctr_drbg_context g_drbg;
+static mbedtls_pk_context       g_key;
+static mbedtls_x509_crt         g_crt;
+static mbedtls_ssl_config       g_conf_server;
+static mbedtls_ssl_config       g_conf_client;
+static int g_ready = 0;
+
+/* Only strong, widely-supported TLS 1.2 suites (RSA and ECDSA certificates,
+ * since peers may use either key type). */
+static const int g_suites[] = {
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+  0
+};
+
+/* ---- entropy: KIRK hardware generator ------------------------------------ */
+
+static int kirk_entropy(void *data, unsigned char *out, size_t len, size_t *olen)
+{
+  static unsigned char buf[28 * 4] __attribute__((aligned(64)));
+  size_t got = 0;
+  (void)data;
+
+  while (got < len) {
+    size_t need = len - got;
+    unsigned int draws = (unsigned int)((need + 19) / 20);
+    int rc, d;
+    if (draws > 4) draws = 4;
+    rc = kirk_trng_bulk(buf, draws);
+    if (rc <= 0) return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+    for (d = 0; d < rc && got < len; ++d) {
+      int i;
+      for (i = 0; i < 20 && got < len; ++i)
+        out[got++] = buf[d * 28 + 8 + i]; /* skip the 8-byte counter field */
+    }
+  }
+  memset(buf, 0, sizeof(buf));
+  *olen = len;
+  return 0;
+}
+
+void kdc_tls_errstr(int rc, char *buf, size_t n)
+{
+  mbedtls_strerror(rc, buf, n);
+}
+
+int kdc_tls_random(unsigned char *out, size_t len)
+{
+  return mbedtls_ctr_drbg_random(&g_drbg, out, len);
+}
+
+/* ---- identity ------------------------------------------------------------ */
+
+static int crt_cn(const mbedtls_x509_crt *crt, char *out, size_t n)
+{
+  const mbedtls_x509_name *nm;
+  for (nm = &crt->subject; nm != NULL; nm = nm->next) {
+    if (nm->oid.len == MBEDTLS_OID_SIZE(MBEDTLS_OID_AT_CN) &&
+        memcmp(nm->oid.p, MBEDTLS_OID_AT_CN, nm->oid.len) == 0) {
+      if (nm->val.len >= n) return -1;
+      memcpy(out, nm->val.p, nm->val.len);
+      out[nm->val.len] = 0;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+static int load_identity(char *cn_out, size_t cn_size)
+{
+  unsigned char *kd = NULL, *cd = NULL;
+  size_t kl, cl;
+  int ok = 0;
+
+  if (kdc_read_file(KEY_PATH, &kd, &kl) != 0 ||
+      kdc_read_file(CRT_PATH, &cd, &cl) != 0)
+    goto out;
+
+  mbedtls_pk_free(&g_key);
+  mbedtls_x509_crt_free(&g_crt);
+  mbedtls_pk_init(&g_key);
+  mbedtls_x509_crt_init(&g_crt);
+
+  if (mbedtls_pk_parse_key(&g_key, kd, kl + 1, NULL, 0) != 0) goto out;
+  if (mbedtls_x509_crt_parse(&g_crt, cd, cl + 1) != 0) goto out;
+  if (mbedtls_pk_check_pair(&g_crt.pk, &g_key) != 0) goto out;
+  if (crt_cn(&g_crt, cn_out, cn_size) != 0 || !kdc_id_valid(cn_out)) goto out;
+  ok = 1;
+out:
+  free(kd);
+  free(cd);
+  if (!ok) {
+    mbedtls_pk_free(&g_key);
+    mbedtls_x509_crt_free(&g_crt);
+    mbedtls_pk_init(&g_key);
+    mbedtls_x509_crt_init(&g_crt);
+  }
+  return ok;
+}
+
+static int generate_identity(char *id_out)
+{
+  unsigned char rnd[16];
+  unsigned char *pem = NULL;
+  char subject[128];
+  static const char hx[] = "0123456789abcdef";
+  mbedtls_x509write_cert wc;
+  mbedtls_mpi serial;
+  int rc, i;
+
+  rc = mbedtls_ctr_drbg_random(&g_drbg, rnd, sizeof(rnd));
+  if (rc != 0) return rc;
+  for (i = 0; i < 16; ++i) {
+    id_out[i * 2] = hx[rnd[i] >> 4];
+    id_out[i * 2 + 1] = hx[rnd[i] & 15];
+  }
+  id_out[32] = 0;
+
+  /* Same key type the current Android app generates (EC, secp256r1): the key
+   * is made in well under a second, and every handshake signs with it, which
+   * is far cheaper on the PSP than RSA-2048. Existing RSA identities still
+   * load. */
+  mbedtls_pk_free(&g_key);
+  mbedtls_pk_init(&g_key);
+  rc = mbedtls_pk_setup(&g_key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY));
+  if (rc != 0) return rc;
+  rc = mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(g_key),
+                           mbedtls_ctr_drbg_random, &g_drbg);
+  if (rc != 0) return rc;
+
+  snprintf(subject, sizeof(subject), "CN=%s,O=KDE,OU=KDE Connect", id_out);
+
+  mbedtls_x509write_crt_init(&wc);
+  mbedtls_mpi_init(&serial);
+  mbedtls_x509write_crt_set_version(&wc, MBEDTLS_X509_CRT_VERSION_3);
+  mbedtls_x509write_crt_set_md_alg(&wc, MBEDTLS_MD_SHA256);
+  mbedtls_x509write_crt_set_subject_key(&wc, &g_key);
+  mbedtls_x509write_crt_set_issuer_key(&wc, &g_key);
+
+  rc = mbedtls_x509write_crt_set_subject_name(&wc, subject);
+  if (rc == 0) rc = mbedtls_x509write_crt_set_issuer_name(&wc, subject);
+  if (rc == 0) rc = mbedtls_mpi_fill_random(&serial, 8, mbedtls_ctr_drbg_random, &g_drbg);
+  if (rc == 0) rc = mbedtls_mpi_set_bit(&serial, 0, 1); /* never zero */
+  if (rc == 0) rc = mbedtls_x509write_crt_set_serial(&wc, &serial);
+  /* Wide fixed window: the PSP clock may be unset, and peers pin the
+   * certificate rather than validating a chain. */
+  if (rc == 0) rc = mbedtls_x509write_crt_set_validity(&wc, "20190101000000",
+                                                       "20491231235959");
+  if (rc == 0) {
+    pem = (unsigned char *)malloc(4096);
+    if (!pem) rc = -1;
+  }
+  if (rc == 0) {
+    rc = mbedtls_x509write_crt_pem(&wc, pem, 4096,
+                                   mbedtls_ctr_drbg_random, &g_drbg);
+    if (rc == 0 && kdc_write_file(CRT_PATH, pem, strlen((char *)pem)) != 0) rc = -1;
+  }
+  if (rc == 0) {
+    rc = mbedtls_pk_write_key_pem(&g_key, pem, 4096);
+    if (rc == 0 && kdc_write_file(KEY_PATH, pem, strlen((char *)pem)) != 0) rc = -1;
+  }
+  free(pem);
+  mbedtls_mpi_free(&serial);
+  mbedtls_x509write_crt_free(&wc);
+  return rc;
+}
+
+/* Accept any presented peer certificate during the handshake: trust is
+ * decided afterwards by comparing it with the pinned DER copy. */
+static int verify_any(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags)
+{
+  (void)ctx; (void)crt; (void)depth;
+  *flags = 0;
+  return 0;
+}
+
+static int setup_confs(void)
+{
+  int rc;
+
+  mbedtls_ssl_config_init(&g_conf_server);
+  mbedtls_ssl_config_init(&g_conf_client);
+
+  rc = mbedtls_ssl_config_defaults(&g_conf_server, MBEDTLS_SSL_IS_SERVER,
+                                   MBEDTLS_SSL_TRANSPORT_STREAM,
+                                   MBEDTLS_SSL_PRESET_DEFAULT);
+  if (rc != 0) return rc;
+  rc = mbedtls_ssl_config_defaults(&g_conf_client, MBEDTLS_SSL_IS_CLIENT,
+                                   MBEDTLS_SSL_TRANSPORT_STREAM,
+                                   MBEDTLS_SSL_PRESET_DEFAULT);
+  if (rc != 0) return rc;
+
+  mbedtls_ssl_conf_rng(&g_conf_server, mbedtls_ctr_drbg_random, &g_drbg);
+  mbedtls_ssl_conf_rng(&g_conf_client, mbedtls_ctr_drbg_random, &g_drbg);
+  mbedtls_ssl_conf_min_version(&g_conf_server, MBEDTLS_SSL_MAJOR_VERSION_3,
+                               MBEDTLS_SSL_MINOR_VERSION_3);
+  mbedtls_ssl_conf_min_version(&g_conf_client, MBEDTLS_SSL_MAJOR_VERSION_3,
+                               MBEDTLS_SSL_MINOR_VERSION_3);
+  mbedtls_ssl_conf_ciphersuites(&g_conf_server, g_suites);
+  mbedtls_ssl_conf_ciphersuites(&g_conf_client, g_suites);
+
+  rc = mbedtls_ssl_conf_own_cert(&g_conf_server, &g_crt, &g_key);
+  if (rc != 0) return rc;
+  rc = mbedtls_ssl_conf_own_cert(&g_conf_client, &g_crt, &g_key);
+  if (rc != 0) return rc;
+
+  /* Server role: ask the peer for its certificate, accept whatever it is
+   * (pinning is checked by the caller). */
+  mbedtls_ssl_conf_authmode(&g_conf_server, MBEDTLS_SSL_VERIFY_OPTIONAL);
+  mbedtls_ssl_conf_ca_chain(&g_conf_server, &g_crt, NULL);
+  mbedtls_ssl_conf_verify(&g_conf_server, verify_any, NULL);
+#ifdef MBEDTLS_SSL_CERT_REQ_CA_LIST_DISABLED
+  mbedtls_ssl_conf_cert_req_ca_list(&g_conf_server,
+                                    MBEDTLS_SSL_CERT_REQ_CA_LIST_DISABLED);
+#endif
+
+  /* Client role: same approach. The peer certificate is retained and
+   * pinned by the caller; chain validation is not meaningful for these
+   * self-signed device certificates. */
+  mbedtls_ssl_conf_authmode(&g_conf_client, MBEDTLS_SSL_VERIFY_OPTIONAL);
+  mbedtls_ssl_conf_ca_chain(&g_conf_client, &g_crt, NULL);
+  mbedtls_ssl_conf_verify(&g_conf_client, verify_any, NULL);
+  return 0;
+}
+
+int kdc_tls_identity_exists(void)
+{
+  return kdc_file_exists(KEY_PATH) && kdc_file_exists(CRT_PATH);
+}
+
+int kdc_tls_init(char device_id[KDC_ID_MAX])
+{
+  int rc;
+  char cn[KDC_ID_MAX];
+  static const char pers[] = "kdeconnect-psp";
+
+  if (g_ready) return 0;
+
+  mbedtls_entropy_init(&g_entropy);
+  mbedtls_ctr_drbg_init(&g_drbg);
+  mbedtls_pk_init(&g_key);
+  mbedtls_x509_crt_init(&g_crt);
+
+  rc = mbedtls_entropy_add_source(&g_entropy, kirk_entropy, NULL, 32,
+                                  MBEDTLS_ENTROPY_SOURCE_STRONG);
+  if (rc != 0) return rc;
+  rc = mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_entropy,
+                             (const unsigned char *)pers, sizeof(pers) - 1);
+  if (rc != 0) return rc;
+
+  if (load_identity(cn, sizeof(cn))) {
+    strcpy(device_id, cn);
+  } else {
+    rc = generate_identity(device_id);
+    if (rc != 0) return rc;
+    if (!load_identity(cn, sizeof(cn))) return -1;
+    strcpy(device_id, cn);
+  }
+
+  rc = setup_confs();
+  if (rc != 0) return rc;
+  g_ready = 1;
+  return 0;
+}
+
+void kdc_tls_free(void)
+{
+  if (!g_ready) return;
+  mbedtls_ssl_config_free(&g_conf_server);
+  mbedtls_ssl_config_free(&g_conf_client);
+  mbedtls_x509_crt_free(&g_crt);
+  mbedtls_pk_free(&g_key);
+  mbedtls_ctr_drbg_free(&g_drbg);
+  mbedtls_entropy_free(&g_entropy);
+  g_ready = 0;
+}
+
+const unsigned char *kdc_tls_own_der(size_t *len)
+{
+  *len = g_crt.raw.len;
+  return g_crt.raw.p;
+}
+
+/* ---- connections --------------------------------------------------------- */
+
+static int bio_send(void *ctx, const unsigned char *buf, size_t len)
+{
+  kdc_conn *c = (kdc_conn *)ctx;
+  int r = (int)send(c->fd, buf, len, 0);
+  if (r < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
+  return r;
+}
+
+static int bio_recv(void *ctx, unsigned char *buf, size_t len)
+{
+  kdc_conn *c = (kdc_conn *)ctx;
+  int w, r;
+  w = kdc_sock_wait_read(c->fd, c->poll_ms);
+  if (w < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
+  if (w == 0) return MBEDTLS_ERR_SSL_WANT_READ;
+  r = (int)recv(c->fd, buf, len, 0);
+  if (r == 0) return MBEDTLS_ERR_NET_CONN_RESET;
+  if (r < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
+  return r;
+}
+
+void kdc_conn_init(kdc_conn *c)
+{
+  memset(c, 0, sizeof(*c));
+  c->fd = -1;
+  c->poll_ms = 100;
+}
+
+static unsigned long long now_ms(void)
+{
+  return sceKernelGetSystemTimeWide() / 1000ULL;
+}
+
+int kdc_conn_handshake(kdc_conn *c, int fd, int as_server, int timeout_ms)
+{
+  unsigned long long deadline = now_ms() + (unsigned long long)timeout_ms;
+  int rc;
+
+  c->fd = fd;
+  c->poll_ms = 100;
+  mbedtls_ssl_init(&c->ssl);
+  c->ssl_ready = 1;
+
+  rc = mbedtls_ssl_setup(&c->ssl, as_server ? &g_conf_server : &g_conf_client);
+  if (rc != 0) return rc;
+  mbedtls_ssl_set_bio(&c->ssl, c, bio_send, bio_recv, NULL);
+
+  for (;;) {
+    rc = mbedtls_ssl_handshake(&c->ssl);
+    if (rc == 0) return 0;
+    if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE)
+      return rc;
+    if (now_ms() > deadline) return -1;
+  }
+}
+
+const unsigned char *kdc_conn_peer_der(kdc_conn *c, size_t *len)
+{
+  const mbedtls_x509_crt *p = mbedtls_ssl_get_peer_cert(&c->ssl);
+  if (!p) { *len = 0; return NULL; }
+  *len = p->raw.len;
+  return p->raw.p;
+}
+
+int kdc_conn_peer_cn(kdc_conn *c, char *out, size_t n)
+{
+  const mbedtls_x509_crt *p = mbedtls_ssl_get_peer_cert(&c->ssl);
+  if (!p) return -1;
+  return crt_cn(p, out, n);
+}
+
+int kdc_conn_read(kdc_conn *c, void *buf, size_t len, int wait_ms)
+{
+  int rc;
+  c->poll_ms = wait_ms;
+  rc = mbedtls_ssl_read(&c->ssl, (unsigned char *)buf, len);
+  if (rc > 0) return rc;
+  if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) return 0;
+  if (rc == 0 || rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return -2;
+  return rc < 0 ? rc : -2;
+}
+
+int kdc_conn_write(kdc_conn *c, const void *buf, size_t len)
+{
+  size_t off = 0;
+  int spins = 0;
+  c->poll_ms = 50;
+  while (off < len) {
+    int r = mbedtls_ssl_write(&c->ssl, (const unsigned char *)buf + off, len - off);
+    if (r > 0) { off += (size_t)r; spins = 0; continue; }
+    if (r == MBEDTLS_ERR_SSL_WANT_WRITE || r == MBEDTLS_ERR_SSL_WANT_READ) {
+      if (++spins > 2000) return -1;
+      continue;
+    }
+    return r < 0 ? r : -1;
+  }
+  return (int)len;
+}
+
+void kdc_conn_close(kdc_conn *c)
+{
+  if (c->ssl_ready) {
+    c->poll_ms = 50;
+    mbedtls_ssl_close_notify(&c->ssl);
+    mbedtls_ssl_free(&c->ssl);
+    c->ssl_ready = 0;
+  }
+  if (c->fd >= 0) {
+    kdc_sock_close(c->fd);
+    c->fd = -1;
+  }
+}

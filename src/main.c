@@ -19,6 +19,7 @@
 #include "kdc_tls.h"
 #include "kdc_link.h"
 #include "kdc_share.h"
+#include "kdc_storage.h"
 #include "ui.h"
 #include "kdc_log.h"
 
@@ -147,7 +148,7 @@ static void draw_main(void)
                 "Announced %u times, heard %u from other devices",
                 st.announces, st.heard_other);
     }
-    hint = "START announce now";
+    hint = "START announce now    SELECT settings";
   } else {
     unsigned col = UI_COL_DIM;
     const char *state = "Not paired";
@@ -156,7 +157,7 @@ static void draw_main(void)
     switch (l->pair) {
       case KDC_PAIRED:
         col = UI_COL_GOOD; state = "Paired";
-        hint = "TRIANGLE send file    SQUARE unpair";
+        hint = "TRIANGLE send file    SELECT settings";
         break;
       case KDC_PAIR_WE_ASKED:
         col = UI_COL_WARN; state = "Waiting for the device to accept pairing...";
@@ -166,7 +167,7 @@ static void draw_main(void)
         hint = "X accept    O reject";
         break;
       default:
-        hint = "SQUARE pair with this device";
+        hint = "SQUARE pair with this device    SELECT settings";
         break;
     }
     ui_text(40, 129, UI_W - 64, col, 0, "%s", state);
@@ -197,8 +198,12 @@ static int connect_tick(int state)
   return (ui_poll() & PSP_CTRL_TRIANGLE) != 0;
 }
 
+static int g_force_pick = 0;   /* ignore the saved Wi-Fi profile once */
+
 static int choose_profile(void)
 {
+  int force = g_force_pick;
+  g_force_pick = 0;
   int ids[KDC_MAX_PROFILES];
   char names[KDC_MAX_PROFILES][48];
   int n = kdc_net_list_profiles(ids, names);
@@ -210,7 +215,7 @@ static int choose_profile(void)
   if (n == 0)
     fatal("No Wi-Fi connection is saved.\nCreate one in Settings > Network Settings > Infrastructure Mode.");
 
-  if (kdc_settings_get("profile", saved, sizeof(saved)) == 0 &&
+  if (!force && kdc_settings_get("profile", saved, sizeof(saved)) == 0 &&
       !(ui_held() & PSP_CTRL_LTRIGGER)) {
     int want = atoi(saved);
     for (i = 0; i < n; ++i)
@@ -228,7 +233,7 @@ static int choose_profile(void)
 /* Connects to a saved profile exactly as the known-good nhpsp app does. If
  * that fails the PSP's own network dialog can be used instead. Returns once an
  * IP address is held. */
-static void connect_wifi(void)
+static void connect_wifi(int force)
 {
   char mask[16];
   char text[220];
@@ -237,8 +242,10 @@ static void connect_wifi(void)
     int profile, rc;
     unsigned b;
 
-    if (kdc_net_is_up() && kdc_net_local(g_ip, mask) == 0) return;
+    if (!force && kdc_net_is_up() && kdc_net_local(g_ip, mask) == 0) return;
 
+    g_force_pick = force;
+    force = 0;
     profile = choose_profile();
     ui_busy("Wi-Fi: connecting   (TRIANGLE cancels)");
     rc = kdc_net_connect(profile, connect_tick);
@@ -263,16 +270,21 @@ static int start_node(void)
   return kdc_node_start(g_id, g_name, g_ip, mask);
 }
 
-static void wifi_lost(void)
+static void rejoin(const char *why, int force_pick)
 {
-  ui_msg("Wi-Fi connection lost");
+  ui_msg("%s", why);
   if (g_cur->up) kdc_link_close(g_cur);
   kdc_node_stop();
-  connect_wifi();
+  connect_wifi(force_pick);
   if (start_node() != 0)
     fatal("Could not open the KDE Connect port (%d-%d).", KDC_PORT_FIRST, KDC_PORT_LAST);
   ui_set_screen(draw_main);
   ui_msg("Back online at %s", g_ip);
+}
+
+static void wifi_lost(void)
+{
+  rejoin("Wi-Fi connection lost", 0);
 }
 
 /* ---- link events ----------------------------------------------------------------------- */
@@ -314,6 +326,79 @@ static void handle_incoming(int fd, const char *ip)
   ui_redraw();
 }
 
+/* ---- settings --------------------------------------------------------------------------- */
+
+static void show_text(const char *title, const char *text)
+{
+  ui_wait_button(title, text, "O back", PSP_CTRL_CIRCLE | PSP_CTRL_CROSS | PSP_CTRL_TRIANGLE);
+}
+
+static void show_save_locations(void)
+{
+  char pic[200], vid[200], oth[200], text[700];
+  kdc_storage_path(KDC_KIND_PICTURE, pic, sizeof(pic));
+  kdc_storage_path(KDC_KIND_VIDEO, vid, sizeof(vid));
+  kdc_storage_path(KDC_KIND_OTHER, oth, sizeof(oth));
+  snprintf(text, sizeof(text),
+           "Everything sent to this PSP is saved.\n\n"
+           "Pictures (jpg, png, gif, bmp, tif):\n%s\n\n"
+           "Videos (mp4):\n%s\n\n"
+           "All other files:\n%s",
+           pic, vid, oth);
+  show_text("Where files are saved", text);
+}
+
+static void show_device_info(void)
+{
+  char text[400];
+  snprintf(text, sizeof(text),
+           "Name: %s\nDevice id: %s\nAddress: %s   port %d\nStorage: %s",
+           g_name, g_id, g_ip, kdc_node_tcp_port(), kdc_storage_root());
+  show_text("Device info", text);
+}
+
+/* Returns 1 when the main screen should refresh because the link changed. */
+static int open_settings(void)
+{
+  for (;;) {
+    char items[4][56];
+    int act[4];
+    int n = 0, pick;
+    int paired = g_cur->up && g_cur->pair == KDC_PAIRED;
+
+    if (paired) {
+      snprintf(items[n], sizeof(items[n]), "Unpair from %.30s", g_cur->peer.name);
+      act[n++] = 0;
+    }
+    snprintf(items[n], sizeof(items[n]), "Where files are saved");   act[n++] = 1;
+    snprintf(items[n], sizeof(items[n]), "Choose Wi-Fi connection"); act[n++] = 2;
+    snprintf(items[n], sizeof(items[n]), "Device info");             act[n++] = 3;
+
+    pick = ui_pick_list("Settings", &items[0][0], sizeof(items[0]), n);
+    if (pick < 0) return 0;
+
+    switch (act[pick]) {
+      case 0: {
+        char text[200];
+        unsigned b;
+        snprintf(text, sizeof(text),
+                 "Unpair from %.40s?\n\nIt has to be paired again before files can be sent.",
+                 g_cur->peer.name);
+        b = ui_wait_button("Unpair", text, "X unpair    O keep paired",
+                           PSP_CTRL_CROSS | PSP_CTRL_CIRCLE);
+        if (b & PSP_CTRL_CROSS) {
+          kdc_link_unpair(g_cur);
+          return 1;
+        }
+        break;
+      }
+      case 1: show_save_locations(); break;
+      case 2: rejoin("Changing Wi-Fi connection", 1); return 1;
+      case 3: show_device_info(); break;
+    }
+  }
+}
+
 static void handle_buttons(unsigned p)
 {
   kdc_link *l = g_cur;
@@ -324,9 +409,9 @@ static void handle_buttons(unsigned p)
     else if (p & PSP_CTRL_CIRCLE) { kdc_link_pair_answer(l, 0); ui_redraw(); }
     return;
   }
-  if (p & PSP_CTRL_SQUARE) {
-    if (l->pair == KDC_PAIR_NONE) kdc_link_pair_request(l);
-    else if (l->pair == KDC_PAIRED) kdc_link_unpair(l);
+  /* Unpairing lives in the settings menu (SELECT), not on a single button. */
+  if ((p & PSP_CTRL_SQUARE) && l->pair == KDC_PAIR_NONE) {
+    kdc_link_pair_request(l);
     ui_redraw();
   }
   if ((p & PSP_CTRL_TRIANGLE) && l->pair == KDC_PAIRED) {
@@ -345,13 +430,14 @@ static void handle_buttons(unsigned p)
 int main(void)
 {
   unsigned long long next_announce = 0, next_try = 0, next_wifi_check = 0;
-  int wifi_bad = 0;
+  int wifi_bad = 0, had_identity;
   char nick[64] = "";
   int rc;
 
   setup_exit_callback();
   kdc_store_init();
   kdc_log_init();
+  kdc_storage_init();
   ui_init();
 
   ui_msg("Starting...");
@@ -361,7 +447,7 @@ int main(void)
   rc = kdc_net_init();
   if (rc < 0)
     fatal("Network start failed at %s.", kdc_net_fail_step());
-  connect_wifi();
+  connect_wifi(0);
   ui_msg("Wi-Fi connected: %s", g_ip);
 
   /* Kernel helper that exposes the KIRK hardware generator. */
@@ -379,6 +465,7 @@ int main(void)
   }
 
   ui_msg("Preparing encryption...");
+  had_identity = kdc_tls_identity_exists();
   ui_busy_reset();
   ui_busy_ex(kdc_tls_identity_exists() ? "Loading the device identity"
                                        : "Creating the device key (first run only)",
@@ -390,6 +477,7 @@ int main(void)
     kdc_tls_errstr(rc, e, sizeof(e));
     fatal("Encryption setup failed (%d): %s", rc, e);
   }
+  ui_msg(had_identity ? "Encryption ready" : "Encryption ready (new device key created)");
 
   if (sceUtilityGetSystemParamString(PSP_SYSTEMPARAM_ID_STRING_NICKNAME, nick, sizeof(nick)) < 0 ||
       nick[0] == 0)
@@ -401,7 +489,7 @@ int main(void)
   g_name[32] = 0;
 
   /* The link may have dropped during key generation. */
-  if (!kdc_net_is_up()) connect_wifi();
+  if (!kdc_net_is_up()) connect_wifi(0);
 
   if (start_node() != 0)
     fatal("Could not open the KDE Connect port (%d-%d).", KDC_PORT_FIRST, KDC_PORT_LAST);
@@ -429,6 +517,15 @@ int main(void)
         next_announce = 0;
         continue;
       }
+    }
+
+    if (p & PSP_CTRL_SELECT) {
+      open_settings();
+      ui_poll();
+      next_announce = 0;
+      next_wifi_check = 0;
+      ui_redraw();
+      continue;
     }
 
     if (g_cur->up) {

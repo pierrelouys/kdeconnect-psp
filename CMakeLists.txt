@@ -51,6 +51,7 @@ add_executable(kdeconnect-psp
   src/ui.c
   src/kdc_log.c
   src/kdc_store.c
+  src/kdc_storage.c
   src/kdc_net.c
   src/kdc_tls.c
   src/kdc_link.c

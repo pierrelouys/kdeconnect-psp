@@ -27,7 +27,7 @@ See `tools/psplink/README.md` for the PSPLink setup (WSL2 USB passthrough via
 
 Copy `EBOOT.PBP` to `ms0:/PSP/GAME/KDECONNECT/`. The app writes next to the
 EBOOT: `kcall.prx`, `device.key.pem`, `device.crt.pem`, `settings.txt`,
-`paired/` and `received/`.
+`paired/` and `received/` (other files).
 
 Requires custom firmware that can load kernel PRX modules (the embedded
 `kcall.prx`, built from the vendored kirk-rng, exposes the KIRK generator, which seeds all
@@ -50,9 +50,17 @@ instead of falling back to weaker randomness.
    If broadcast is blocked, put the other device's IP (one per line) in
    `peers.txt`; the PSP then sends its announcement directly to it.
 4. SQUARE on the PSP requests pairing (or accept a request from the other
-   side with X / reject with O). SQUARE again unpairs.
+   side with X / reject with O). Unpairing is in the settings menu (SELECT),
+   behind a confirmation.
 5. TRIANGLE (when paired) opens a file browser on `ms0:/`; X selects the file.
-   Files sent from the other device are stored in `received/`.
+   Everything sent from the other device is saved. Pictures (jpg, png, gif,
+   bmp, tif) go to `PICTURE/` and MP4 videos to `VIDEO/` at the root of the
+   memory stick (`ms0:/`, or `ef0:/` on a PSP Go, whichever the app runs from),
+   where the PSP shows them itself. All other files go to `received/` next to
+   the EBOOT. After each transfer the app shows the folder it saved to;
+   SELECT > "Where files are saved" lists all three.
+5b. SELECT opens the settings menu: unpair, where files are saved, choose a
+   different Wi-Fi connection, device info.
    Hold CIRCLE to cancel a transfer.
 
 The app writes `kdeconnect-psp.log` next to the EBOOT (or on `host0:/` under
@@ -108,6 +116,7 @@ One link at a time; no multi-device handling.
 * `src/kdc_link.c` discovery, TLS link, pairing
 * `src/kdc_share.c` file send/receive
 * `src/kdc_store.c` settings and trusted-device store
+* `src/kdc_storage.c` memory stick device (ms0:/ef0:) and where received files go
 * `src/ui.c` GU + intraFont screens, input, file browser, PSP network dialog
 * `src/main.c` startup, main screen, main loop
 * `tools/psplink/` PSPLink runner and WSL2/USB helpers

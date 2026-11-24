@@ -1,5 +1,6 @@
 #include "ui.h"
 #include "kdc_log.h"
+#include "kdc_storage.h"
 
 #include <pspkernel.h>
 #include <pspdisplay.h>
@@ -521,7 +522,7 @@ int ui_pick_list(const char *title, const char *items, size_t stride, int count)
     if (p & PSP_CTRL_UP) sel = (sel + count - 1) % count;
     if (p & PSP_CTRL_DOWN) sel = (sel + 1) % count;
     if (p & PSP_CTRL_CROSS) return sel;
-    if (p & PSP_CTRL_TRIANGLE) return -1;
+    if (p & (PSP_CTRL_TRIANGLE | PSP_CTRL_CIRCLE)) return -1;
     if (sel < top) top = sel;
     if (sel >= top + rows) top = sel - rows + 1;
 
@@ -532,7 +533,7 @@ int ui_pick_list(const char *title, const char *items, size_t stride, int count)
       if (i == sel) ui_fill(8, base - 12, UI_W - 16, 16, UI_COL_SEL);
       ui_text(20, base, UI_W - 40, UI_COL_TEXT, 0, "%s", items + (size_t)i * stride);
     }
-    ui_footer("UP/DOWN move    X select    TRIANGLE cancel");
+    ui_footer("UP/DOWN move    X select    O back");
     frame_finish();
     frame_present();
   }
@@ -601,11 +602,12 @@ static void path_up(char *path)
 
 int ui_pick_file(char *out, size_t out_size)
 {
-  static char cwd[256] = "ms0:/";
+  static char cwd[256] = "";
   Entry *list = NULL;
   int count = 0, sel = 0, top = 0, i, reload = 1;
   const int rows = BROWSER_ROWS;
 
+  if (!cwd[0]) snprintf(cwd, sizeof(cwd), "%s", kdc_storage_root());
   ui_poll();
   for (;;) {
     unsigned p;

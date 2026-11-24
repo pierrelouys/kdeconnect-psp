@@ -2,6 +2,7 @@
 
 #include "kdc_net.h"
 #include "kdc_store.h"
+#include "kdc_storage.h"
 #include "ui.h"
 #include "kdc_log.h"
 
@@ -74,7 +75,8 @@ static int same_cert(kdc_conn *c, const kdc_link *l)
 static int receive_payload(kdc_link *l, const char *wire_name,
                            unsigned long long size, int port)
 {
-  char name[128], path[200], err[80];
+  char name[128], path[320], dir[200], err[80];
+  kdc_kind kind;
   kdc_conn c;
   SceUID out = -1;
   unsigned char *buf = NULL;
@@ -82,14 +84,21 @@ static int receive_payload(kdc_link *l, const char *wire_name,
   int fd, rc, ok = 0, cancelled = 0;
 
   sanitize_name(wire_name, name, sizeof(name));
-  unique_path(KDC_DIR_RECEIVED, name, path, sizeof(path));
+  /* Pictures and MP4 videos go where the PSP finds them; everything else
+   * (any type at all) goes to the separate folder next to the app. */
+  kind = kdc_kind_of(name);
+  if (kdc_storage_dir(kind, dir, sizeof(dir)) != 0) {
+    kind = KDC_KIND_OTHER;
+    if (kdc_storage_dir(kind, dir, sizeof(dir)) != 0) { ui_msg("No folder to save into"); return -1; }
+  }
+  unique_path(dir, name, path, sizeof(path));
   kdc_conn_init(&c);
 
   ui_msg("Receiving %.44s", name);
   out = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
   if (out < 0) { ui_msg("Cannot create %.40s", path); return -1; }
 
-  if (size == 0) { sceIoClose(out); ui_msg("Received empty file %.40s", name); return 0; }
+  if (size == 0) { sceIoClose(out); ui_msg("Received empty file %.40s", name); ui_msg("Saved in %.64s", dir); return 0; }
 
   buf = (unsigned char *)malloc(CHUNK);
   if (!buf) goto fail;
@@ -137,17 +146,22 @@ fail:
   kdc_conn_close(&c);
   if (out >= 0) sceIoClose(out);
   free(buf);
-  if (ok) ui_msg("Received %.40s (%u KB)", name, (unsigned)(size >> 10));
-  else sceIoRemove(path);
+  if (ok) {
+    ui_msg("Received %.40s (%u KB)", name, (unsigned)(size >> 10));
+    ui_msg("Saved in %.64s", dir);
+  } else {
+    sceIoRemove(path);
+  }
   return ok ? 0 : -1;
 }
 
 static void save_text(const char *base, const char *text)
 {
-  char path[200];
-  unique_path(KDC_DIR_RECEIVED, base, path, sizeof(path));
+  char path[320], dir[200];
+  if (kdc_storage_dir(KDC_KIND_OTHER, dir, sizeof(dir)) != 0) { ui_msg("No folder to save into"); return; }
+  unique_path(dir, base, path, sizeof(path));
   if (kdc_write_file(path, text, strlen(text)) == 0)
-    ui_msg("Saved shared %.20s: %.36s", base, text);
+    ui_msg("Saved shared text in %.60s", dir);
   else
     ui_msg("Could not save shared text");
 }

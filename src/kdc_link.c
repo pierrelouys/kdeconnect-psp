@@ -396,7 +396,10 @@ static int read_line(kdc_link *l, int wait_ms, char **line)
       *line = out;
       return 1;
     }
-    if (l->rx_len >= RX_MAX) return -1;   /* oversize packet */
+    if (l->rx_len >= RX_MAX) {              /* oversize packet: skip it, keep the link */
+      kdc_log("link %s: packet over %d bytes skipped", l->ip, RX_MAX);
+      l->rx_len = 0;
+    }
     r = kdc_conn_read(&l->conn, l->rx + l->rx_len, RX_MAX - l->rx_len,
                       tries ? 20 : wait_ms);
     if (r == 0) return 0;

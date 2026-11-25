@@ -92,9 +92,48 @@ static void setup_exit_callback(void)
 
 /* ---- state -------------------------------------------------------------------- */
 
-static kdc_link g_links[2];
+/* Several devices can be linked at once. g_cur is the one the screen shows and
+ * "Send a file" goes to (the one whose menu was opened last). */
+#define MAX_LINKS 4
+static kdc_link g_links[MAX_LINKS];
 static kdc_link *g_cur = &g_links[0];
-static kdc_link *g_spare = &g_links[1];
+
+static int links_up(void)
+{
+  int i, n = 0;
+  for (i = 0; i < MAX_LINKS; ++i) if (g_links[i].up) n++;
+  return n;
+}
+
+static void links_close_all(void)
+{
+  int i;
+  for (i = 0; i < MAX_LINKS; ++i) kdc_link_close(&g_links[i]);
+}
+
+static kdc_link *link_free_slot(void)
+{
+  int i;
+  for (i = 0; i < MAX_LINKS; ++i) if (!g_links[i].up) return &g_links[i];
+  return NULL;
+}
+
+static kdc_link *link_with_id(const char *id)
+{
+  int i;
+  for (i = 0; i < MAX_LINKS; ++i)
+    if (g_links[i].up && strcmp(g_links[i].peer.id, id) == 0) return &g_links[i];
+  return NULL;
+}
+
+/* Keeps g_cur on a link that is up whenever there is one. */
+static void links_normalize(void)
+{
+  int i;
+  if (g_cur->up) return;
+  for (i = 0; i < MAX_LINKS; ++i) if (g_links[i].up) { g_cur = &g_links[i]; return; }
+}
+
 
 static char g_id[KDC_ID_MAX];
 static char g_name[64];
@@ -124,60 +163,6 @@ static void fatal(const char *fmt, ...)
 
 #define LOG_ROWS 2
 
-/* Main menu: the entries depend on the link state. */
-enum { MI_SEND, MI_PAIR, MI_ACCEPT, MI_REJECT, MI_ANNOUNCE, MI_SETTINGS };
-#define MI_MAX 4
-#define MI_SETTLE_MS 500     /* ignore X right after the entries change */
-
-static int g_mi[MI_MAX];
-static int g_mn = 0, g_msel = 0;
-static unsigned long long g_mi_ok_ms = 0;
-
-static const char *mi_label(int id, const kdc_link *l)
-{
-  static char buf[96];
-  switch (id) {
-    case MI_SEND:     return "Send a file";
-    case MI_PAIR:     snprintf(buf, sizeof(buf), "Pair with %.50s", l->peer.name); return buf;
-    case MI_ACCEPT:   return "Accept pairing";
-    case MI_REJECT:   return "Reject pairing";
-    case MI_ANNOUNCE: return "Announce now";
-    case MI_SETTINGS: return "Settings";
-  }
-  return "";
-}
-
-/* Rebuilds the entries; keeps the selection on the same entry when it is
- * still there, otherwise it goes to the first one. Whenever the entries
- * change (for example a pairing request comes in) X is ignored for a moment,
- * so a press meant for the old entries cannot choose a new one. */
-static void build_main_menu(unsigned long long now)
-{
-  const kdc_link *l = g_cur;
-  int old[MI_MAX], old_n = g_mn, old_sel = g_mi[g_msel < MI_MAX ? g_msel : 0], i, same;
-
-  memcpy(old, g_mi, sizeof(old));
-  g_mn = 0;
-  if (l->up) {
-    if (l->pair == KDC_PAIRED) g_mi[g_mn++] = MI_SEND;
-    else if (l->pair == KDC_PAIR_NONE) g_mi[g_mn++] = MI_PAIR;
-    else if (l->pair == KDC_PAIR_PEER_ASKED) { g_mi[g_mn++] = MI_ACCEPT; g_mi[g_mn++] = MI_REJECT; }
-  } else {
-    g_mi[g_mn++] = MI_ANNOUNCE;
-  }
-  g_mi[g_mn++] = MI_SETTINGS;
-
-  same = (old_n == g_mn);
-  for (i = 0; same && i < g_mn; ++i) if (old[i] != g_mi[i]) same = 0;
-  if (!same) {
-    g_msel = 0;
-    for (i = 0; i < g_mn; ++i) if (g_mi[i] == old_sel && old_n > 0) g_msel = i;
-    if (old_n > 0 && g_mi[g_msel] != old_sel) g_msel = 0;
-    g_mi_ok_ms = now + MI_SETTLE_MS;
-  }
-  if (g_msel >= g_mn) g_msel = 0;
-}
-
 static void refresh_wifi(unsigned long long now)
 {
   if (now - g_wifi_t < WIFI_INFO_MS && g_wifi_t) return;
@@ -185,84 +170,7 @@ static void refresh_wifi(unsigned long long now)
   kdc_net_wifi_info(&g_wifi);
 }
 
-static void draw_main(void)
-{
-  const kdc_link *l = g_cur;
-  int i, n, first;
-
-  ui_header("KDE Connect", g_ip);
-
-  /* This device, and the live Wi-Fi signal. */
-  ui_fill(12, 42, UI_W - 24, 40, UI_COL_PANEL);
-  ui_text(24, 61, 230, UI_COL_TEXT, 1, "%s", g_name);
-  ui_text(24, 77, 230, UI_COL_DIM, 0, "id %.8s...", g_id);
-  if (g_wifi.state == PSP_NET_APCTL_STATE_GOT_IP) {
-    ui_signal(268, 76, g_wifi.strength);
-    if (g_wifi.strength >= 0)
-      ui_text(300, 61, UI_W - 36 - 300, ui_signal_color(g_wifi.strength), 0, "Wi-Fi %d%%", g_wifi.strength);
-    else
-      ui_text(300, 61, UI_W - 36 - 300, UI_COL_DIM, 0, "Wi-Fi signal unknown");
-    ui_text(300, 77, UI_W - 36 - 300, UI_COL_DIM, 0, "%s  ch %d", g_wifi.ssid, g_wifi.channel);
-  } else {
-    ui_signal(268, 76, -1);
-    ui_text(300, 61, UI_W - 36 - 300, UI_COL_BAD, 0, "Wi-Fi not connected");
-    ui_text(300, 77, UI_W - 36 - 300, UI_COL_DIM, 0, "%s", kdc_net_state_name(g_wifi.state));
-  }
-
-  /* Link status. */
-  ui_fill(12, 90, UI_W - 24, 48, UI_COL_PANEL);
-  if (!l->up) {
-    ui_fill(24, 102, 8, 8, UI_COL_WARN);
-    ui_text(40, 110, UI_W - 64, UI_COL_TEXT, 1, "Searching for devices");
-    {
-      kdc_node_stats st;
-      kdc_node_get_stats(&st);
-      if (!st.udp_open)
-        ui_text(40, 129, UI_W - 64, UI_COL_BAD, 0,
-                "Discovery port is busy: devices can only connect to us.");
-      else
-        ui_text(40, 129, UI_W - 64, UI_COL_DIM, 0,
-                "Announced %u times, heard %u from other devices",
-                st.announces, st.heard_other);
-    }
-  } else {
-    unsigned col = UI_COL_DIM;
-    const char *state = "Not paired";
-    ui_fill(24, 102, 8, 8, UI_COL_GOOD);
-    ui_text(40, 110, UI_W - 64, UI_COL_TEXT, 1, "%s  (%s)", l->peer.name, l->ip);
-    switch (l->pair) {
-      case KDC_PAIRED:
-        col = UI_COL_GOOD; state = "Paired: ready to send and receive files";
-        break;
-      case KDC_PAIR_WE_ASKED:
-        col = UI_COL_WARN; state = "Waiting for the device to accept pairing...";
-        break;
-      case KDC_PAIR_PEER_ASKED:
-        col = UI_COL_WARN; state = "Pairing requested";
-        break;
-      default:
-        break;
-    }
-    ui_text(40, 129, UI_W - 64, col, 0, "%s", state);
-  }
-
-  /* Menu. */
-  for (i = 0; i < g_mn; ++i) {
-    int base = 162 + i * 22;
-    int sel = (i == g_msel);
-    if (sel) ui_fill(8, base - 15, UI_W - 16, 21, UI_COL_SEL);
-    ui_text(20, base, UI_W - 40, sel ? UI_COL_ACCENT : UI_COL_TEXT, sel, "%s", mi_label(g_mi[i], l));
-  }
-
-  /* Recent messages. */
-  n = ui_msg_count();
-  first = n > LOG_ROWS ? n - LOG_ROWS : 0;
-  for (i = first; i < n; ++i)
-    ui_text(16, 226 + (i - first) * 16, UI_W - 32,
-            i == n - 1 ? UI_COL_TEXT : UI_COL_DIM, 0, "%s", ui_msg_line(i));
-
-  ui_footer("UP/DOWN select    X choose");
-}
+static void draw_main(void);
 
 /* ---- Wi-Fi ----------------------------------------------------------------------- */
 
@@ -458,8 +366,7 @@ static int start_node(void)
 static void rejoin(const char *why)
 {
   ui_msg("%s", why);
-  kdc_link_close(g_cur);
-  kdc_link_close(g_spare);
+  links_close_all();
   kdc_node_stop();
   connect_wifi(1);
   if (start_node() != 0)
@@ -470,41 +377,328 @@ static void rejoin(const char *why)
 
 /* ---- link events ----------------------------------------------------------------------- */
 
-static void drop_link(const char *why)
+static void drop_link(kdc_link *l, const char *why)
 {
-  if (why) ui_msg("%s", why);
-  kdc_link_close(g_cur);
+  if (why) ui_msg("%s: %.40s", why, l->peer.name);
+  kdc_link_close(l);
+  links_normalize();
   ui_redraw();
+}
+
+/* Handles what a transfer left queued, for the link that queued it. */
+static void service_pending(kdc_link *l)
+{
+  for (;;) {
+    cJSON *q = kdc_share_pop_pending();
+    if (!q) break;
+    if (l->up) kdc_share_handle(l, q);
+    cJSON_Delete(q);
+  }
+}
+
+/* Devices whose identity we heard. Every datagram is kept (it used to be read
+ * and thrown away whenever a connect attempt was still resting, so a phone's
+ * single broadcast could be lost); each one is tried once per datagram. */
+#define CAND_MAX 4
+static struct {
+  kdc_peer_info peer;
+  char ip[16];
+  unsigned long long seen;
+  int used, fresh;
+} g_cand[CAND_MAX];
+static int g_cand_rr;
+
+static void cand_note(const kdc_peer_info *p, const char *ip, unsigned long long now)
+{
+  int i, slot = -1;
+  for (i = 0; i < CAND_MAX; ++i)
+    if (g_cand[i].used && strcmp(g_cand[i].peer.id, p->id) == 0) { slot = i; break; }
+  if (slot < 0) {
+    for (i = 0; i < CAND_MAX; ++i) if (!g_cand[i].used) { slot = i; break; }
+    if (slot < 0) {
+      slot = 0;
+      for (i = 1; i < CAND_MAX; ++i) if (g_cand[i].seen < g_cand[slot].seen) slot = i;
+    }
+    kdc_log("heard device %.32s (%s v%d) at %s", p->name, p->id, p->version, ip);
+  }
+  g_cand[slot].peer = *p;
+  strncpy(g_cand[slot].ip, ip, sizeof(g_cand[slot].ip) - 1);
+  g_cand[slot].ip[sizeof(g_cand[slot].ip) - 1] = 0;
+  g_cand[slot].seen = now;
+  g_cand[slot].used = 1;
+  g_cand[slot].fresh = 1;
+}
+
+static int cand_pick(void)
+{
+  int k;
+  for (k = 1; k <= CAND_MAX; ++k) {
+    int i = (g_cand_rr + k) % CAND_MAX;
+    if (g_cand[i].used && g_cand[i].fresh) { g_cand_rr = i; g_cand[i].fresh = 0; return i; }
+  }
+  return -1;
 }
 
 static void try_connect_out(const kdc_peer_info *peer, const char *ip)
 {
+  kdc_link *slot;
+  if (link_with_id(peer->id)) return;              /* already linked */
+  slot = link_free_slot();
+  if (!slot) return;
   kdc_log("UDP identity from %s (%s v%d tcp %d)", ip, peer->id, peer->version, peer->tcp_port);
   ui_msg("Connecting to %.40s...", peer->name);
-  if (kdc_link_connect_out(g_cur, peer, ip) == 0)
+  if (kdc_link_connect_out(slot, peer, ip) == 0) {
     ui_msg("Linked with %.40s", peer->name);
+    if (!g_cur->up) g_cur = slot;
+  }
   ui_redraw();
 }
 
 static void handle_incoming(int fd, const char *ip)
 {
-  /* Only a second connection from the device we are already linked with
-   * replaces the current link; anything else is turned away. */
-  int rc = kdc_link_accept_in(g_spare, fd, ip);
+  /* A new connection takes a free slot. A second connection from a device we
+   * are already linked with replaces that device's old link. */
+  kdc_link *slot = link_free_slot(), *old;
+  int rc;
+  if (!slot) { kdc_sock_close(fd); return; }
+  rc = kdc_link_accept_in(slot, fd, ip);
   kdc_log("incoming TCP from %s: accept_in = %d", ip, rc);
   if (rc != 0) return;
-  if (g_cur->up && strcmp(g_cur->peer.id, g_spare->peer.id) != 0) {
-    kdc_link_close(g_spare);
-    return;
+  old = link_with_id(slot->peer.id);
+  if (old && old != slot) {
+    int was_cur = (old == g_cur);
+    kdc_link_close(old);
+    if (was_cur) g_cur = slot;
   }
-  if (g_cur->up) kdc_link_close(g_cur);
-  {
-    kdc_link *t = g_cur;
-    g_cur = g_spare;
-    g_spare = t;
-  }
-  ui_msg("Linked with %.40s", g_cur->peer.name);
+  if (!g_cur->up) g_cur = slot;
+  ui_msg("Linked with %.40s", slot->peer.name);
   ui_redraw();
+}
+
+/* ---- main screen: one list of devices and actions -------------------------- */
+
+#define LIST_Y0       90
+#define LIST_ROWS     5
+#define ROW_H         22
+#define FOUND_AGE_MS  90000ULL
+#define MI_SETTLE_MS  500       /* ignore X right after the list changes */
+
+enum { R_LINK, R_FOUND, R_ANNOUNCE, R_SETTINGS };
+typedef struct { int kind; int idx; } mrow;
+#define ROW_MAX (MAX_LINKS + CAND_MAX + 2)
+#define KEY_LEN (KDC_ID_MAX + 4)
+
+static mrow g_rows[ROW_MAX];
+static char g_keys[ROW_MAX][KEY_LEN];
+static int  g_nrows = 0, g_sel = 0, g_top = 0;
+static unsigned long long g_mi_ok_ms = 0;
+static int g_prev_pair[MAX_LINKS];
+
+static void row_key(const mrow *r, char *out)
+{
+  const char *id = "";
+  if (r->kind == R_LINK) id = g_links[r->idx].peer.id;
+  else if (r->kind == R_FOUND) id = g_cand[r->idx].peer.id;
+  snprintf(out, KEY_LEN, "%d%s", r->kind, id);
+}
+
+/* Devices that are linked, devices heard but not linked, then the actions.
+ * The selection stays on the same entry when it is still there. */
+static void build_rows(unsigned long long now)
+{
+  mrow nr[ROW_MAX];
+  char nk[ROW_MAX][KEY_LEN];
+  char selkey[KEY_LEN];
+  int n = 0, i, same;
+
+  selkey[0] = 0;
+  if (g_nrows > 0 && g_sel < g_nrows) strcpy(selkey, g_keys[g_sel]);
+
+  for (i = 0; i < MAX_LINKS; ++i)
+    if (g_links[i].up) { nr[n].kind = R_LINK; nr[n].idx = i; n++; }
+  for (i = 0; i < CAND_MAX; ++i)
+    if (g_cand[i].used && g_cand[i].peer.version >= 6 &&
+        now - g_cand[i].seen < FOUND_AGE_MS && !link_with_id(g_cand[i].peer.id) &&
+        link_free_slot()) {
+      nr[n].kind = R_FOUND; nr[n].idx = i; n++;
+    }
+  nr[n].kind = R_ANNOUNCE; nr[n].idx = 0; n++;
+  nr[n].kind = R_SETTINGS; nr[n].idx = 0; n++;
+  for (i = 0; i < n; ++i) row_key(&nr[i], nk[i]);
+
+  same = (n == g_nrows);
+  for (i = 0; same && i < n; ++i) if (strcmp(nk[i], g_keys[i]) != 0) same = 0;
+  memcpy(g_rows, nr, sizeof(nr[0]) * (size_t)n);
+  memcpy(g_keys, nk, sizeof(nk));
+  g_nrows = n;
+  if (!same) {
+    int found = 0;
+    for (i = 0; i < n; ++i) if (selkey[0] && strcmp(nk[i], selkey) == 0) { g_sel = i; found = 1; }
+    if (!found) g_sel = 0;
+    g_mi_ok_ms = now + MI_SETTLE_MS;
+  }
+  if (g_sel >= g_nrows) g_sel = 0;
+  if (g_sel < g_top) g_top = g_sel;
+  if (g_sel >= g_top + LIST_ROWS) g_top = g_sel - LIST_ROWS + 1;
+  if (g_top < 0) g_top = 0;
+}
+
+static void send_file_to(kdc_link *l)
+{
+  char path[256];
+  if (ui_pick_file(path, sizeof(path))) {
+    kdc_share_send_file(l, path);
+    service_pending(l);
+  }
+  ui_poll();
+}
+
+static void draw_main(void)
+{
+  unsigned long long now = mono_ms();
+  int i, n, first;
+
+  ui_header("KDE Connect", g_ip);
+
+  /* This device, and the live Wi-Fi signal. */
+  ui_fill(12, 42, UI_W - 24, 40, UI_COL_PANEL);
+  ui_text(24, 61, 230, UI_COL_TEXT, 1, "%s", g_name);
+  ui_text(24, 77, 230, UI_COL_DIM, 0, "id %.8s...", g_id);
+  if (g_wifi.state == PSP_NET_APCTL_STATE_GOT_IP) {
+    ui_signal(268, 76, g_wifi.strength);
+    if (g_wifi.strength >= 0)
+      ui_text(300, 61, UI_W - 36 - 300, ui_signal_color(g_wifi.strength), 0, "Wi-Fi %d%%", g_wifi.strength);
+    else
+      ui_text(300, 61, UI_W - 36 - 300, UI_COL_DIM, 0, "Wi-Fi signal unknown");
+    ui_text(300, 77, UI_W - 36 - 300, UI_COL_DIM, 0, "%s  ch %d", g_wifi.ssid, g_wifi.channel);
+  } else {
+    ui_signal(268, 76, -1);
+    ui_text(300, 61, UI_W - 36 - 300, UI_COL_BAD, 0, "Wi-Fi not connected");
+    ui_text(300, 77, UI_W - 36 - 300, UI_COL_DIM, 0, "%s", kdc_net_state_name(g_wifi.state));
+  }
+
+  /* The list. */
+  ui_fill(12, LIST_Y0, UI_W - 24, LIST_ROWS * ROW_H + 8, UI_COL_PANEL);
+  for (i = 0; i < LIST_ROWS && g_top + i < g_nrows; ++i) {
+    const mrow *r = &g_rows[g_top + i];
+    int base = LIST_Y0 + 18 + i * ROW_H;
+    int sel = (g_top + i == g_sel);
+    if (sel) ui_fill(14, base - 15, UI_W - 28, 21, UI_COL_SEL);
+    switch (r->kind) {
+      case R_LINK: {
+        const kdc_link *l = &g_links[r->idx];
+        unsigned col = UI_COL_DIM;
+        const char *state = "Not paired";
+        if (l->pair == KDC_PAIRED) { col = UI_COL_GOOD; state = "Paired"; }
+        else if (l->pair == KDC_PAIR_PEER_ASKED) { col = UI_COL_WARN; state = "Wants to pair"; }
+        else if (l->pair == KDC_PAIR_WE_ASKED) { col = UI_COL_WARN; state = "Waiting for it to accept"; }
+        ui_fill(24, base - 8, 8, 8, UI_COL_GOOD);
+        ui_text(40, base, 240, sel ? UI_COL_ACCENT : UI_COL_TEXT, 1, "%s", l->peer.name);
+        ui_text(290, base, UI_W - 290 - 24, col, 0, "%s", state);
+        break;
+      }
+      case R_FOUND: {
+        const kdc_peer_info *p = &g_cand[r->idx].peer;
+        ui_fill(24, base - 8, 8, 8, UI_COL_WARN);
+        ui_text(40, base, 240, sel ? UI_COL_ACCENT : UI_COL_TEXT, 1, "%s", p->name);
+        ui_text(290, base, UI_W - 290 - 24, UI_COL_DIM, 0, "Found: X connects");
+        break;
+      }
+      case R_ANNOUNCE: {
+        kdc_node_stats st;
+        kdc_node_get_stats(&st);
+        ui_text(40, base, 240, sel ? UI_COL_ACCENT : UI_COL_TEXT, sel, "Search for devices now");
+        if (!st.udp_open)
+          ui_text(290, base, UI_W - 290 - 24, UI_COL_BAD, 0, "Discovery port busy");
+        else
+          ui_text(290, base, UI_W - 290 - 24, UI_COL_DIM, 0, "Heard %u, sent %u", st.heard_other, st.announces);
+        break;
+      }
+      default:
+        ui_text(40, base, 240, sel ? UI_COL_ACCENT : UI_COL_TEXT, sel, "Settings");
+        break;
+    }
+  }
+  if (g_top > 0) ui_text_right(UI_W - 18, LIST_Y0 + 14, UI_COL_DIM, 0, "^");
+  if (g_top + LIST_ROWS < g_nrows) ui_text_right(UI_W - 18, LIST_Y0 + LIST_ROWS * ROW_H + 4, UI_COL_DIM, 0, "v");
+  (void)now;
+
+  /* Recent messages. */
+  n = ui_msg_count();
+  first = n > LOG_ROWS ? n - LOG_ROWS : 0;
+  for (i = first; i < n; ++i)
+    ui_text(16, 226 + (i - first) * 16, UI_W - 32,
+            i == n - 1 ? UI_COL_TEXT : UI_COL_DIM, 0, "%s", ui_msg_line(i));
+
+  ui_footer("UP/DOWN select    X choose");
+}
+
+/* Everything you can do with one linked device. */
+static void device_menu(kdc_link *l)
+{
+  enum { A_SEND, A_PAIR, A_ACCEPT, A_REJECT, A_UNPAIR, A_DISC, A_BACK };
+  const char *items[5];
+  int act[5], n = 0, c;
+  const char *state;
+  char title[64], text[160];
+
+  g_cur = l;
+  switch (l->pair) {
+    case KDC_PAIRED:
+      state = "Paired: ready to send and receive files.";
+      items[n] = "Send a file"; act[n++] = A_SEND;
+      items[n] = "Unpair";      act[n++] = A_UNPAIR;
+      break;
+    case KDC_PAIR_PEER_ASKED:
+      state = "This device asks to pair with the PSP.";
+      items[n] = "Accept pairing"; act[n++] = A_ACCEPT;
+      items[n] = "Reject pairing"; act[n++] = A_REJECT;
+      break;
+    case KDC_PAIR_WE_ASKED:
+      state = "Waiting for the device to accept pairing...";
+      break;
+    default:
+      state = "Not paired. Pair to send and receive files.";
+      items[n] = "Pair"; act[n++] = A_PAIR;
+      break;
+  }
+  items[n] = "Disconnect"; act[n++] = A_DISC;
+  items[n] = "Back";       act[n++] = A_BACK;
+
+  snprintf(title, sizeof(title), "%.50s", l->peer.name);
+  snprintf(text, sizeof(text), "%s\n%s", l->ip, state);
+  c = ui_choose(title, text, items, n);
+  ui_poll();
+
+  switch (act[c]) {
+    case A_SEND:
+      send_file_to(l);
+      break;
+    case A_PAIR:   kdc_link_pair_request(l); break;
+    case A_ACCEPT: kdc_link_pair_answer(l, 1); break;
+    case A_REJECT: kdc_link_pair_answer(l, 0); break;
+    case A_UNPAIR: {
+      unsigned b;
+      snprintf(text, sizeof(text),
+               "Unpair from %.40s?\n\nIt has to be paired again before files can be sent.",
+               l->peer.name);
+      b = ui_wait_button("Unpair", text, "X unpair    O keep paired",
+                         PSP_CTRL_CROSS | PSP_CTRL_CIRCLE);
+      if (b & PSP_CTRL_CROSS) {
+        kdc_link_unpair(l);
+        ui_msg("Unpaired from %.40s", l->peer.name);
+      }
+      break;
+    }
+    case A_DISC:
+      ui_msg("Disconnected from %.40s", l->peer.name);
+      kdc_link_close(l);
+      links_normalize();
+      break;
+    default:
+      break;
+  }
+  ui_poll();
 }
 
 /* Wi-Fi dropped (or went silent): run the recovery ladder, then bring the
@@ -514,8 +708,7 @@ static void recover_wifi(void)
   int rc;
 
   kdc_log("Wi-Fi drop detected: closing link and sockets");
-  kdc_link_close(g_cur);
-  kdc_link_close(g_spare);
+  links_close_all();
   kdc_node_stop();                 /* sockets must not outlive a stack restart */
 
   rc = kdc_wifi_recover("connection dropped or silent");
@@ -609,8 +802,8 @@ int main(void)
   if (start_node() != 0)
     fatal("Could not open the KDE Connect port (%d-%d).", KDC_PORT_FIRST, KDC_PORT_LAST);
 
-  kdc_link_init(&g_links[0]);
-  kdc_link_init(&g_links[1]);
+  { int i; for (i = 0; i < MAX_LINKS; ++i) kdc_link_init(&g_links[i]); }
+  g_cur = &g_links[0];
 
   kdc_log("listening on tcp %d", kdc_node_tcp_port());
   refresh_wifi(mono_ms());
@@ -626,15 +819,39 @@ int main(void)
     kdc_net_drain_events();
     refresh_wifi(now);
 
-    build_main_menu(now);
-    if (p & PSP_CTRL_UP)   g_msel = (g_msel + g_mn - 1) % g_mn;
-    if (p & PSP_CTRL_DOWN) g_msel = (g_msel + 1) % g_mn;
+    links_normalize();
+    ui_lock();
+    build_rows(now);
+    ui_unlock();
+    if (p & PSP_CTRL_UP)   g_sel = (g_sel + g_nrows - 1) % g_nrows;
+    if (p & PSP_CTRL_DOWN) g_sel = (g_sel + 1) % g_nrows;
+    if (g_sel < g_top) g_top = g_sel;
+    if (g_sel >= g_top + LIST_ROWS) g_top = g_sel - LIST_ROWS + 1;
     if ((p & PSP_CTRL_CROSS) && now >= g_mi_ok_ms) {
-      kdc_link *l = g_cur;
-      switch (g_mi[g_msel]) {
-        case MI_SETTINGS: {
+      mrow r = g_rows[g_sel];
+      switch (r.kind) {
+        case R_LINK:
+          device_menu(&g_links[r.idx]);
+          g_wifi_t = 0;
+          continue;
+        case R_FOUND:
+          g_cand[r.idx].fresh = 0;
+          try_connect_out(&g_cand[r.idx].peer, g_cand[r.idx].ip);
+          next_try = mono_ms() + RETRY_MS;
+          break;
+        case R_ANNOUNCE: {
+          int sent = kdc_node_announce();
+          kdc_node_stats st;
+          kdc_node_get_stats(&st);
+          if (sent > 0) ui_msg("Announced to the network (%d target%s)", sent, sent == 1 ? "" : "s");
+          else ui_msg("Announce failed (send error %d)", st.last_send_rc);
+          next_announce = now + ANNOUNCE_MS;
+          break;
+        }
+        default: {
           menu_ctx mc;
           int act;
+          links_normalize();
           mc.link = g_cur;
           mc.name = g_name;
           mc.id = g_id;
@@ -647,30 +864,6 @@ int main(void)
           if (act & MENU_REJOIN) rejoin("Changing Wi-Fi connection");
           continue;
         }
-        case MI_ANNOUNCE: {
-          int sent = kdc_node_announce();
-          kdc_node_stats st;
-          kdc_node_get_stats(&st);
-          if (sent > 0) ui_msg("Announced to the network (%d target%s)", sent, sent == 1 ? "" : "s");
-          else ui_msg("Announce failed (send error %d)", st.last_send_rc);
-          next_announce = now + ANNOUNCE_MS;
-          break;
-        }
-        case MI_PAIR:
-          kdc_link_pair_request(l);
-          break;
-        case MI_ACCEPT:
-          kdc_link_pair_answer(l, 1);
-          break;
-        case MI_REJECT:
-          kdc_link_pair_answer(l, 0);
-          break;
-        case MI_SEND: {
-          char path[256];
-          if (ui_pick_file(path, sizeof(path))) kdc_share_send_file(l, path);
-          ui_poll();
-          break;
-        }
       }
     }
 
@@ -681,35 +874,51 @@ int main(void)
       continue;
     }
 
-    if (g_cur->up) {
-      cJSON *pkt = NULL;
-      int r = kdc_link_poll(g_cur, &pkt);
-      if (r < 0) {
-        drop_link("Device disconnected");
-      } else if (r > 0) {
-        kdc_share_handle(g_cur, pkt);
-        cJSON_Delete(pkt);
-        for (;;) {
-          cJSON *q = g_cur->up ? kdc_share_pop_pending() : NULL;
-          if (!q) break;
-          kdc_share_handle(g_cur, q);
-          cJSON_Delete(q);
-        }
-        g_wifi_t = 0;
-        ui_redraw();
-      }
-      if (g_cur->up && kdc_node_poll_accept(&fd, ip)) handle_incoming(fd, ip);
-    } else {
+    {
       kdc_peer_info peer;
-      if (now >= next_announce) {
-        kdc_node_announce();
-        next_announce = now + ANNOUNCE_MS;
+      int i, n, ci, nup = links_up();
+
+      for (i = 0; i < MAX_LINKS; ++i) {
+        kdc_link *l = &g_links[i];
+        cJSON *pkt = NULL;
+        int r;
+        if (!l->up) continue;
+        r = kdc_link_poll_wait(l, &pkt, nup > 1 ? 5 : 30);
+        if (r < 0) {
+          drop_link(l, "Device disconnected");
+        } else if (r > 0) {
+          kdc_share_handle(l, pkt);
+          cJSON_Delete(pkt);
+          service_pending(l);
+          g_wifi_t = 0;
+          ui_redraw();
+        }
+      }
+      links_normalize();
+      for (i = 0; i < MAX_LINKS; ++i) {
+        int pr = g_links[i].up ? g_links[i].pair : KDC_PAIR_NONE;
+        if (pr == KDC_PAIR_PEER_ASKED && g_prev_pair[i] != KDC_PAIR_PEER_ASKED)
+          ui_msg("%.40s wants to pair: open it in the list", g_links[i].peer.name);
+        g_prev_pair[i] = pr;
+      }
+
+      /* Discovery keeps running while linked, so more devices can join. */
+      if (link_free_slot()) {
+        /* Announce only while nothing is linked: a device that hears an
+         * announcement opens a new connection even when one is already up,
+         * and each new connection starts pairing over from nothing. */
+        if (nup == 0 && now >= next_announce) {
+          kdc_node_announce();
+          next_announce = now + ANNOUNCE_MS;
+        }
+        for (n = 0; n < 8 && kdc_node_poll_udp(&peer, ip); ++n) cand_note(&peer, ip, now);
+        if (now >= next_try && (ci = cand_pick()) >= 0) {
+          try_connect_out(&g_cand[ci].peer, g_cand[ci].ip);
+          next_try = mono_ms() + RETRY_MS;
+        }
       }
       if (kdc_node_poll_accept(&fd, ip)) {
         handle_incoming(fd, ip);
-        next_try = mono_ms() + RETRY_MS;
-      } else if (kdc_node_poll_udp(&peer, ip) && now >= next_try) {
-        try_connect_out(&peer, ip);
         next_try = mono_ms() + RETRY_MS;
       }
     }

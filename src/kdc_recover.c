@@ -110,7 +110,7 @@ static void draw(void)
 {
   unsigned long long now = mono_ms();
   if (now - g_w_t >= 1000) { g_w_t = now; kdc_net_wifi_info(&g_w); }
-  ui_draw(recover_screen);
+  ui_show(recover_screen);
 }
 
 static void status(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

@@ -194,7 +194,7 @@ int menu_settings(const menu_ctx *ctx)
     unsigned p = ui_poll();
     int act;
 
-    if (dirty) { build(ctx); if (g_sel >= g_n) g_sel = g_n - 1; dirty = 0; }
+    if (dirty) { ui_lock(); build(ctx); if (g_sel >= g_n) g_sel = g_n - 1; ui_unlock(); dirty = 0; }
     act = g_act[g_sel];
 
     if (p & PSP_CTRL_UP) g_sel = (g_sel + g_n - 1) % g_n;

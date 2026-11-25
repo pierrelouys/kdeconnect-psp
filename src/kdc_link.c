@@ -202,7 +202,12 @@ int kdc_node_poll_udp(kdc_peer_info *out, char ip[16])
   if (!parse_identity(buf, out)) { g_stats.heard_junk++; return 0; }
   if (strcmp(out->id, g_id) == 0) { g_stats.heard_own++; return 0; }  /* our own broadcast */
   g_stats.heard_other++;
-  if (out->version < 6) return 0;                /* pre-TLS protocol */
+  strncpy(g_stats.last_name, out->name, sizeof(g_stats.last_name) - 1);
+  g_stats.last_name[sizeof(g_stats.last_name) - 1] = 0;
+  strncpy(g_stats.last_ip, ip, sizeof(g_stats.last_ip) - 1);
+  g_stats.last_ip[sizeof(g_stats.last_ip) - 1] = 0;
+  g_stats.last_version = out->version;
+  if (out->version < 6) { g_stats.heard_old++; return 0; }                /* pre-TLS protocol */
   return 1;
 }
 
@@ -439,7 +444,6 @@ static void handle_pair(kdc_link *l, cJSON *root)
     } else {
       l->pair = KDC_PAIR_PEER_ASKED;
       l->pair_t0 = mono_ms();
-      ui_msg("%.36s wants to pair: X accept, O reject", l->peer.name);
     }
   } else {
     if (l->pair == KDC_PAIRED) {

@@ -47,6 +47,10 @@ typedef struct {
   unsigned heard_own;     /* datagrams that were our own broadcast coming back */
   unsigned heard_other;   /* identity datagrams from other devices */
   unsigned heard_junk;    /* datagrams that were not an identity packet */
+  unsigned heard_old;     /* identities from devices with a protocol older than 6 */
+  char last_name[24];     /* last other device heard */
+  char last_ip[16];
+  int  last_version;
 } kdc_node_stats;
 
 #ifdef __cplusplus

@@ -37,6 +37,12 @@ typedef struct kdc_xfer {
   char wifi_ssid[33];
   void (*saved_screen)(void);  /* main screen, restored at the end */
   void (*on_packet)(cJSON *pkt);   /* control-link packets seen meanwhile */
+  /* Diagnostics, microseconds; kdc_share.c logs and clears them each second. */
+  struct {
+    unsigned long long last_exit_us;      /* when xfer_service() last returned */
+    unsigned calls, svc_max_us, gap_max_us, draws, draw_max_us;
+    unsigned long long svc_us, draw_us;
+  } diag;
 } kdc_xfer;
 
 #ifdef __cplusplus

@@ -180,9 +180,14 @@ static void xfer_screen(void)
 
 static void draw(kdc_xfer *x)
 {
+  unsigned long long t0 = sceKernelGetSystemTimeWide(), dt;
   x->last_draw = now_ms();
   g_xf = x;
-  ui_draw(xfer_screen);
+  ui_show(xfer_screen);            /* the UI thread draws it; no waiting here */
+  dt = sceKernelGetSystemTimeWide() - t0;
+  x->diag.draws++;
+  x->diag.draw_us += dt;
+  if (dt > x->diag.draw_max_us) x->diag.draw_max_us = (unsigned)dt;
 }
 
 /* ---- lifecycle ----------------------------------------------------------- */
@@ -272,7 +277,7 @@ void xfer_progress(kdc_xfer *x, unsigned long long done)
 
 /* ---- service ---------------------------------------------------------------- */
 
-int xfer_service(kdc_xfer *x)
+static int service_body(kdc_xfer *x)
 {
   unsigned long long now = now_ms();
   unsigned p;
@@ -327,6 +332,25 @@ int xfer_service(kdc_xfer *x)
 
   if (now - x->last_draw >= DRAW_MS) draw(x);
   return 0;
+}
+
+/* Wraps the work above with timing: how long one call takes, and how long the
+ * caller stayed away between two calls. */
+int xfer_service(kdc_xfer *x)
+{
+  unsigned long long t0 = sceKernelGetSystemTimeWide(), t1;
+  int rc;
+  if (x->diag.last_exit_us) {
+    unsigned long long gap = t0 - x->diag.last_exit_us;
+    if (gap > x->diag.gap_max_us) x->diag.gap_max_us = (unsigned)gap;
+  }
+  rc = service_body(x);
+  t1 = sceKernelGetSystemTimeWide();
+  x->diag.calls++;
+  x->diag.svc_us += t1 - t0;
+  if (t1 - t0 > x->diag.svc_max_us) x->diag.svc_max_us = (unsigned)(t1 - t0);
+  x->diag.last_exit_us = t1;
+  return rc;
 }
 
 int xfer_abort_cb(void *x) { return xfer_service((kdc_xfer *)x); }

@@ -77,21 +77,119 @@ static void frame_finish(void)
   sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
 }
 
+/* Presents the frame just drawn. Used by the UI thread and by the network
+ * dialog (which parks the UI thread and drives the frames itself). */
+static void swap_now(void)
+{
+  sceDisplayWaitVblankStart();
+  sceGuSwapBuffers();
+}
+
 static void frame_present(void)
 {
   UI_EXIT_IF_REQUESTED();
-  sceDisplayWaitVblankStart();
-  sceGuSwapBuffers();
+  swap_now();
+}
+
+/* ---- the UI thread -------------------------------------------------------------
+ * All drawing happens on one thread of its own, at the display's pace, no
+ * matter what the rest of the app is doing (TLS handshakes, file transfers,
+ * Wi-Fi recovery, long file operations). Other threads only choose WHAT is
+ * shown: ui_set_screen() sets the screen, ui_draw()/ui_show()/ui_redraw()
+ * ask for a particular one. A screen callback runs on the UI thread with the
+ * draw lock held, so state it reads is never freed under it. */
+
+#define UI_THREAD_PRIO   0x1E        /* above the main thread (0x20) */
+#define UI_THREAD_STACK  (64 * 1024)
+
+static SceUID g_ui_thid = -1;
+static SceUID g_lock = -1;
+static void (*volatile g_active)(void) = NULL;   /* NULL: the current screen */
+static volatile unsigned g_began = 0, g_done = 0;
+static volatile int g_park = 0, g_parked = 0;
+
+void ui_lock(void)   { if (g_lock >= 0) sceKernelWaitSema(g_lock, 1, NULL); }
+void ui_unlock(void) { if (g_lock >= 0) sceKernelSignalSema(g_lock, 1); }
+
+static void startup_screen(void);
+static void load_script_fonts(void);
+
+static int ui_thread(SceSize args, void *argp)
+{
+  int first = 1;
+  (void)args; (void)argp;
+  for (;;) {
+    void (*fn)(void);
+
+    if (g_park) {
+      g_parked = 1;
+      while (g_park) sceKernelDelayThread(2000);
+      g_parked = 0;
+      continue;
+    }
+    ui_lock();
+    fn = g_active ? g_active : (g_screen ? g_screen : startup_screen);
+    g_began++;
+    frame_begin();
+    fn();
+    ui_unlock();            /* the list holds no pointers into app data */
+    frame_finish();
+    swap_now();
+    g_done = g_began;
+
+    if (first) {            /* the first frame is up; now load the CJK fonts */
+      first = 0;
+      load_script_fonts();
+    }
+  }
+  return 0;
+}
+
+/* Asks for `fn` (NULL = the current screen). Returns the frame number that
+ * will be the first to show it. */
+static unsigned ui_request(void (*fn)(void))
+{
+  unsigned target;
+  ui_lock();
+  g_active = fn;
+  target = g_began + 1;
+  ui_unlock();
+  return target;
+}
+
+/* Waits (main thread) until frame `target` has been presented. Bounded, so a
+ * stalled display can never hang the caller. */
+static void ui_wait_frame(unsigned target)
+{
+  unsigned long long t0 = sceKernelGetSystemTimeWide();
+  while ((int)(g_done - target) < 0) {
+    UI_EXIT_IF_REQUESTED();
+    if (sceKernelGetSystemTimeWide() - t0 > 100000ULL) break;
+    sceKernelDelayThread(1000);
+  }
+}
+
+/* Ends a modal screen: its data (often on the caller's stack) is about to go
+ * away, so the UI thread goes back to the current screen first. */
+static void modal_end(void)
+{
+  ui_lock();
+  g_active = NULL;
+  ui_unlock();
 }
 
 void ui_draw(void (*fn)(void))
 {
   kdc_mem_poll();
   if (!g_ready) return;
-  frame_begin();
-  if (fn) fn();
-  frame_finish();
-  frame_present();
+  ui_wait_frame(ui_request(fn));
+}
+
+void ui_show(void (*fn)(void))
+{
+  kdc_mem_poll();
+  if (!g_ready) return;
+  ui_request(fn);
 }
 
 /* ---- primitives -------------------------------------------------------------- */
@@ -301,12 +399,18 @@ static void startup_screen(void)
             "%s", g_lines[i]);
 }
 
-void ui_set_screen(void (*fn)(void)) { g_screen = fn; }
+void ui_set_screen(void (*fn)(void))
+{
+  ui_lock();
+  g_screen = fn;
+  g_active = NULL;
+  ui_unlock();
+}
 void (*ui_get_screen(void))(void) { return g_screen; }
 
 void ui_redraw(void)
 {
-  ui_draw(g_screen ? g_screen : startup_screen);
+  ui_draw(NULL);
 }
 
 void ui_msg(const char *fmt, ...)
@@ -321,13 +425,15 @@ void ui_msg(const char *fmt, ...)
   kdc_log("%s", tmp);
   tmp[UI_MSG_WIDTH] = 0;
 
+  ui_lock();
   if (g_line_count == UI_MSG_LINES) {
     for (i = 1; i < UI_MSG_LINES; ++i)
       memcpy(g_lines[i - 1], g_lines[i], UI_MSG_WIDTH + 1);
     g_line_count--;
   }
   strcpy(g_lines[g_line_count++], tmp);
-  ui_redraw();
+  ui_unlock();
+  ui_show(NULL);
 }
 
 const char *ui_msg_line(int i)
@@ -389,7 +495,7 @@ static void load_script_fonts(void)
   if (!head) return;
   if (g_font[0]) intraFontSetAltFont(g_font[0], head);
   if (g_font[1]) intraFontSetAltFont(g_font[1], head);
-}
+}  /* runs on the UI thread, between frames */
 
 void ui_init(void)
 {
@@ -401,36 +507,30 @@ void ui_init(void)
   g_font[0] = load_font("flash0:/font/ltn8.pgf", "flash0:/font/ltn0.pgf");
   g_font[1] = load_font("flash0:/font/ltn10.pgf", "flash0:/font/ltn2.pgf");
   g_ready = 1;
-  ui_redraw();
-  load_script_fonts();
+
+  g_lock = sceKernelCreateSema("ui_lock", 0, 1, 1, NULL);
+  g_ui_thid = sceKernelCreateThread("ui", ui_thread, UI_THREAD_PRIO, UI_THREAD_STACK,
+                                    PSP_THREAD_ATTR_USER, NULL);
+  if (g_ui_thid >= 0) sceKernelStartThread(g_ui_thid, 0, NULL);
+  else kdc_log("ui thread: create failed 0x%08X", (unsigned)g_ui_thid);
 }
 
 /* ---- busy ------------------------------------------------------------------------- */
 
-static unsigned long long g_busy_t0 = 0, g_busy_last_call = 0, g_busy_last_draw = 0;
+static unsigned long long g_busy_t0 = 0, g_busy_last_call = 0;
+static char g_busy_label[96], g_busy_sub[96];
 
 void ui_busy_reset(void)
 {
   g_busy_last_call = 0;   /* the next call restarts the elapsed-time counter */
-  g_busy_last_draw = 0;
 }
 
-void ui_busy_ex(const char *label, const char *sub)
+static void busy_screen(void)
 {
   unsigned long long now = sceKernelGetSystemTimeWide();
-  unsigned secs;
-  int i, phase;
+  unsigned secs = (unsigned)((now - g_busy_t0) / 1000000ULL);
+  int i, phase = (int)((now / 80000ULL) % 12ULL);
 
-  UI_EXIT_IF_REQUESTED();
-  if (now - g_busy_last_call > 2000000ULL) g_busy_t0 = now;
-  g_busy_last_call = now;
-  if (now - g_busy_last_draw < 30000ULL) return;
-  g_busy_last_draw = now;
-
-  secs = (unsigned)((now - g_busy_t0) / 1000000ULL);
-  phase = (int)((now / 80000ULL) % 12ULL);
-
-  frame_begin();
   ui_header("KDE Connect", NULL);
   for (i = 0; i < 12; ++i) {
     int d = (phase - i + 12) % 12;
@@ -440,11 +540,25 @@ void ui_busy_ex(const char *label, const char *sub)
     int y = 104 + (int)(sinf(ang) * 24.0f) - 3;
     ui_fill(x, y, 6, 6, (alpha << 24) | 0x00E9AE3Du);
   }
-  ui_text_center(UI_W / 2, 164, UI_COL_TEXT, 0, "%s", label);
+  ui_text_center(UI_W / 2, 164, UI_COL_TEXT, 0, "%s", g_busy_label);
   ui_text_center(UI_W / 2, 190, UI_COL_DIM, 0, "%u:%02u", secs / 60, secs % 60);
-  if (sub && sub[0]) ui_text_center(UI_W / 2, 222, UI_COL_DIM, 0, "%s", sub);
-  frame_finish();
-  frame_present();
+  if (g_busy_sub[0]) ui_text_center(UI_W / 2, 222, UI_COL_DIM, 0, "%s", g_busy_sub);
+}
+
+/* Only names the job; the UI thread animates it and counts the time. */
+void ui_busy_ex(const char *label, const char *sub)
+{
+  unsigned long long now = sceKernelGetSystemTimeWide();
+
+  UI_EXIT_IF_REQUESTED();
+  if (!g_ready) return;
+  ui_lock();
+  if (now - g_busy_last_call > 2000000ULL) g_busy_t0 = now;
+  g_busy_last_call = now;
+  snprintf(g_busy_label, sizeof(g_busy_label), "%s", label ? label : "");
+  snprintf(g_busy_sub, sizeof(g_busy_sub), "%s", sub ? sub : "");
+  ui_unlock();
+  ui_request(busy_screen);
 }
 
 void ui_busy(const char *label)
@@ -470,7 +584,7 @@ unsigned ui_wait_button(const char *title, const char *text,
   ui_poll();
   for (;;) {
     unsigned p = ui_poll() & mask;
-    if (p) return p;
+    if (p) { modal_end(); return p; }
     ui_draw(wait_button_screen);
   }
 }
@@ -504,7 +618,7 @@ int ui_choose(const char *title, const char *text,
     unsigned p = ui_poll();
     if (p & PSP_CTRL_UP)   g_ch_sel = (g_ch_sel + count - 1) % count;
     if (p & PSP_CTRL_DOWN) g_ch_sel = (g_ch_sel + 1) % count;
-    if (p & PSP_CTRL_CROSS) return g_ch_sel;
+    if (p & PSP_CTRL_CROSS) { int c = g_ch_sel; modal_end(); return c; }
     ui_draw(choose_screen);
   }
 }
@@ -565,6 +679,12 @@ int ui_net_dialog(void)
   kdc_log("netconf init = 0x%08X", (unsigned)rc);
   if (rc < 0) return rc;
 
+  /* The dialog drives the frames itself: the UI thread steps aside. */
+  if (g_ui_thid >= 0) {
+    g_park = 1;
+    while (!g_parked) sceKernelDelayThread(1000);
+  }
+
   while (!finished) {
     frame_begin();
     netdlg_screen();
@@ -592,6 +712,8 @@ int ui_net_dialog(void)
     frame_present();
   }
   kdc_log("netconf result = 0x%08X", (unsigned)data.base.result);
+  modal_end();
+  g_park = 0;
   return data.base.result;
 }
 
@@ -626,8 +748,8 @@ int ui_pick_list(const char *title, const char *items, size_t stride, int count)
     unsigned p = ui_poll();
     if (p & PSP_CTRL_UP) g_pl_sel = (g_pl_sel + count - 1) % count;
     if (p & PSP_CTRL_DOWN) g_pl_sel = (g_pl_sel + 1) % count;
-    if (p & PSP_CTRL_CROSS) return g_pl_sel;
-    if (p & (PSP_CTRL_TRIANGLE | PSP_CTRL_CIRCLE)) return -1;
+    if (p & PSP_CTRL_CROSS) { int c = g_pl_sel; modal_end(); return c; }
+    if (p & (PSP_CTRL_TRIANGLE | PSP_CTRL_CIRCLE)) { modal_end(); return -1; }
     if (g_pl_sel < g_pl_top) g_pl_top = g_pl_sel;
     if (g_pl_sel >= g_pl_top + rows) g_pl_top = g_pl_sel - rows + 1;
     ui_draw(pick_list_screen);
@@ -735,7 +857,18 @@ static void browser_screen(void)
     ui_footer("X open/select    O back    L/R page    TRIANGLE cancel");
 }
 
-static int browse(char *cwd, size_t cwd_size, char *out, size_t out_size, int folders_only)
+/* The UI thread reads the list: it lets go of it before it is freed. */
+static void release_list(Entry **list)
+{
+  ui_lock();
+  g_br_list = NULL;
+  g_br_count = 0;
+  ui_unlock();
+  free(*list);
+  *list = NULL;
+}
+
+static int browse_inner(char *cwd, size_t cwd_size, char *out, size_t out_size, int folders_only)
 {
   Entry *list = NULL;
   int count = 0, sel = 0, top = 0, reload = 1;
@@ -745,8 +878,7 @@ static int browse(char *cwd, size_t cwd_size, char *out, size_t out_size, int fo
   for (;;) {
     unsigned p;
     if (reload) {
-      free(list);
-      list = NULL;
+      release_list(&list);
       if (load_dir(cwd, &list, &count, folders_only) < 0) return 0;
       sel = (folders_only && count > 1) ? 1 : 0;
       top = 0;
@@ -759,22 +891,22 @@ static int browse(char *cwd, size_t cwd_size, char *out, size_t out_size, int fo
       if (p & PSP_CTRL_LTRIGGER) { sel -= rows; if (sel < 0) sel = 0; }
       if (p & PSP_CTRL_RTRIGGER) { sel += rows; if (sel >= count) sel = count - 1; }
     }
-    if (p & PSP_CTRL_TRIANGLE) { free(list); return 0; }
+    if (p & PSP_CTRL_TRIANGLE) { release_list(&list); return 0; }
     if (folders_only && (p & PSP_CTRL_START)) {
       snprintf(out, out_size, "%s", cwd);
-      free(list);
+      release_list(&list);
       return 1;
     }
     if (p & PSP_CTRL_CIRCLE) {
       if (!is_root(cwd)) { path_up(cwd); reload = 1; continue; }
-      free(list);
+      release_list(&list);
       return 0;
     }
     if ((p & PSP_CTRL_CROSS) && count > 0) {
       Entry *e = &list[sel];
       if (e->kind == 2) {
         snprintf(out, out_size, "%s", cwd);
-        free(list);
+        release_list(&list);
         return 1;
       }
       if (e->kind == 1) {
@@ -788,17 +920,26 @@ static int browse(char *cwd, size_t cwd_size, char *out, size_t out_size, int fo
       }
       if (strlen(cwd) + strlen(e->name) + 1 <= out_size) {
         snprintf(out, out_size, "%s%s", cwd, e->name);
-        free(list);
+        release_list(&list);
         return 1;
       }
     }
     if (sel < top) top = sel;
     if (sel >= top + rows) top = sel - rows + 1;
 
+    ui_lock();
     g_br_cwd = cwd; g_br_list = list; g_br_count = count;
     g_br_sel = sel; g_br_top = top; g_br_folders = folders_only;
+    ui_unlock();
     ui_draw(browser_screen);
   }
+}
+
+static int browse(char *cwd, size_t cwd_size, char *out, size_t out_size, int folders_only)
+{
+  int r = browse_inner(cwd, cwd_size, out, out_size, folders_only);
+  modal_end();
+  return r;
 }
 
 int ui_pick_file(char *out, size_t out_size)

@@ -18,6 +18,7 @@
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/error.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -466,30 +467,114 @@ const unsigned char *kdc_tls_own_der(size_t *len)
 
 /* ---- connections --------------------------------------------------------- */
 
+static unsigned long long now_us(void)
+{
+  return sceKernelGetSystemTimeWide();
+}
+
+#define ST_MAX(field, v) do { if ((v) > (field)) (field) = (unsigned)(v); } while (0)
+
+/* Largest piece handed to send() in non-blocking send mode: two full TCP
+ * segments, so a piece never needs more room than the stack makes available
+ * when it reports the socket writable. */
+#define SEND_PIECE 2920
+
 static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
   kdc_conn *c = (kdc_conn *)ctx;
+  kdc_conn_stats *st = &c->stats;
+  unsigned long long t0, t1, t2;
   int w, r;
-  /* Never block in send(): a stalled peer must not freeze the UI. */
-  w = kdc_sock_wait_write(c->fd, 50);
-  if (w < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
-  if (w == 0) return MBEDTLS_ERR_SSL_WANT_WRITE;
+
+  /* Wait for room first, so a stalled peer does not hold the thread inside
+   * send(). In non-blocking send mode the socket itself never blocks either:
+   * send() takes what fits and returns at once, so the caller (and with it
+   * the screen and the buttons) is back in control after every piece. */
+  t0 = now_us();
+  w = kdc_sock_wait_write(c->fd, c->nb ? 20 : 50);
+  t1 = now_us();
+  st->bs_sel_us += t1 - t0;
+  ST_MAX(st->bs_sel_max_us, t1 - t0);
+  if (w < 0) { st->bs_err++; return MBEDTLS_ERR_NET_SEND_FAILED; }
+  if (w == 0) { st->bs_timeouts++; return MBEDTLS_ERR_SSL_WANT_WRITE; }
+  if (c->nb && len > SEND_PIECE) len = SEND_PIECE;
   r = (int)send(c->fd, buf, len, 0);
-  if (r < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
+  t2 = now_us();
+  st->bs_calls++;
+  st->bs_send_us += t2 - t1;
+  ST_MAX(st->bs_send_max_us, t2 - t1);
+  if (r < 0) {
+    st->bs_errno = errno;
+    if (c->nb && kdc_sock_error(c->fd) == 0) {      /* buffer full: try again */
+      st->bs_blocked++;
+      sceKernelDelayThread(2000);
+      st->bs_nap_us += now_us() - t2;
+      return MBEDTLS_ERR_SSL_WANT_WRITE;
+    }
+    st->bs_err++;
+    return MBEDTLS_ERR_NET_SEND_FAILED;
+  }
+  if (r == 0 && c->nb) {
+    st->bs_zero++;
+    sceKernelDelayThread(2000);
+    st->bs_nap_us += now_us() - t2;
+    return MBEDTLS_ERR_SSL_WANT_WRITE;
+  }
+  st->bs_bytes += (unsigned)r;
+  ST_MAX(st->bs_acc_max, r);
+  if ((size_t)r < len) st->bs_partial++;
+  if (c->last_send_ok_us) {
+    unsigned long long gap = t1 - c->last_send_ok_us;
+    unsigned ms = (unsigned)(gap / 1000ULL);
+    int b = ms < 5 ? 0 : ms < 20 ? 1 : ms < 50 ? 2 : ms < 100 ? 3 :
+            ms < 250 ? 4 : ms < 500 ? 5 : ms < 1000 ? 6 : 7;
+    st->bs_gap[b]++;
+    ST_MAX(st->bs_gap_max_us, gap);
+  }
+  c->last_send_ok_us = t2;
   return r;
 }
 
 static int bio_recv(void *ctx, unsigned char *buf, size_t len)
 {
   kdc_conn *c = (kdc_conn *)ctx;
+  kdc_conn_stats *st = &c->stats;
+  unsigned long long t0, t1, t2;
   int w, r;
+  t0 = now_us();
   w = kdc_sock_wait_read(c->fd, c->poll_ms);
+  t1 = now_us();
+  st->br_sel_us += t1 - t0;
+  ST_MAX(st->br_sel_max_us, t1 - t0);
   if (w < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
-  if (w == 0) return MBEDTLS_ERR_SSL_WANT_READ;
+  if (w == 0) { st->br_timeouts++; return MBEDTLS_ERR_SSL_WANT_READ; }
   r = (int)recv(c->fd, buf, len, 0);
+  t2 = now_us();
+  st->br_calls++;
+  st->br_recv_us += t2 - t1;
+  ST_MAX(st->br_recv_max_us, t2 - t1);
   if (r == 0) return MBEDTLS_ERR_NET_CONN_RESET;
-  if (r < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
+  if (r < 0) {
+    /* Non-blocking socket: "nothing there after all" is not a failure. */
+    if (c->nb && kdc_sock_error(c->fd) == 0) return MBEDTLS_ERR_SSL_WANT_READ;
+    return MBEDTLS_ERR_NET_RECV_FAILED;
+  }
+  st->br_bytes += (unsigned)r;
   return r;
+}
+
+void kdc_conn_nonblocking_send(kdc_conn *c)
+{
+  if (c->fd < 0) return;
+  kdc_sock_set_nonblock(c->fd, 1);
+  c->nb = 1;
+}
+
+void kdc_conn_describe(kdc_conn *c, char *out, size_t n)
+{
+  if (!c->ssl_ready) { snprintf(out, n, "no session"); return; }
+  snprintf(out, n, "%s %s", mbedtls_ssl_get_version(&c->ssl),
+           mbedtls_ssl_get_ciphersuite(&c->ssl));
 }
 
 void kdc_conn_set_abort(kdc_conn *c, int (*fn)(void *), void *arg)
@@ -557,8 +642,18 @@ int kdc_conn_peer_cn(kdc_conn *c, char *out, size_t n)
 int kdc_conn_read(kdc_conn *c, void *buf, size_t len, int wait_ms)
 {
   int rc;
+  unsigned long long t0;
   c->poll_ms = wait_ms;
+  t0 = now_us();
   rc = mbedtls_ssl_read(&c->ssl, (unsigned char *)buf, len);
+  {
+    unsigned long long dt = now_us() - t0;
+    c->stats.sr_calls++;
+    c->stats.sr_us += dt;
+    ST_MAX(c->stats.sr_max_us, dt);
+    if (rc > 0) c->stats.sr_bytes += (unsigned)rc;
+    else if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) c->stats.sr_want++;
+  }
   if (rc > 0) return rc;
   if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) return 0;
   if (rc == 0 || rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return -2;
@@ -571,7 +666,14 @@ int kdc_conn_write(kdc_conn *c, const void *buf, size_t len)
   unsigned long long last_progress = now_ms();
   c->poll_ms = 20;
   while (off < len) {
+    unsigned long long t0 = now_us(), dt;
     int r = mbedtls_ssl_write(&c->ssl, (const unsigned char *)buf + off, len - off);
+    dt = now_us() - t0;
+    c->stats.sw_calls++;
+    c->stats.sw_us += dt;
+    ST_MAX(c->stats.sw_max_us, dt);
+    if (r > 0) c->stats.sw_bytes += (unsigned)r;
+    else if (r == MBEDTLS_ERR_SSL_WANT_WRITE || r == MBEDTLS_ERR_SSL_WANT_READ) c->stats.sw_want++;
     if (r > 0) { off += (size_t)r; last_progress = now_ms(); continue; }
     if (r == MBEDTLS_ERR_SSL_WANT_WRITE || r == MBEDTLS_ERR_SSL_WANT_READ) {
       if (aborted(c)) return KDC_ERR_ABORTED;
@@ -581,6 +683,12 @@ int kdc_conn_write(kdc_conn *c, const void *buf, size_t len)
     return r < 0 ? r : -1;
   }
   return (int)len;
+}
+
+void kdc_conn_stats_take(kdc_conn *c, kdc_conn_stats *out)
+{
+  *out = c->stats;
+  memset(&c->stats, 0, sizeof(c->stats));
 }
 
 void kdc_conn_close(kdc_conn *c)
@@ -596,4 +704,5 @@ void kdc_conn_close(kdc_conn *c)
     kdc_sock_close(c->fd);
     c->fd = -1;
   }
+  c->nb = 0;
 }

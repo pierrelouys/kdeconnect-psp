@@ -29,6 +29,180 @@ static unsigned long long mono_ms(void)
   return sceKernelGetSystemTimeWide() / 1000ULL;
 }
 
+/* ---- transfer diagnostics ---------------------------------------------------
+ * Once a second during the data phase, three log lines say where the time went
+ * in that second, for sending and receiving alike:
+ *   diag <dir>   the transfer loop: bytes, file I/O, the TLS call, the transfer
+ *                screen service (calls, time, longest gap between calls, draws)
+ *   diag tls-*   inside the TLS call: mbedtls, select() waits, send()/recv()
+ *   diag net     network pool, Wi-Fi signal
+ * Everything is measured and nothing is interpreted here. */
+#define MS(us) ((unsigned)((us) / 1000ULL))
+
+#define XD_THR 40
+typedef struct { SceUID id; unsigned long long us; char name[32]; } xthr;
+
+typedef struct {
+  unsigned long long t_us, done0, io_us, net_us;
+  unsigned io_max, net_max, chunks;
+  xthr thr[XD_THR];                 /* CPU time of every thread, last second */
+  int nthr;
+  SceUID self;
+} xdiag;
+
+/* CPU time (microseconds run) of every thread we are allowed to look at. */
+static int xd_threads(xthr *t)
+{
+  SceUID ids[XD_THR];
+  int n = 0, i, k = 0;
+  if (sceKernelGetThreadmanIdList(SCE_KERNEL_TMID_Thread, ids, XD_THR, &n) < 0) return 0;
+  if (n > XD_THR) n = XD_THR;
+  for (i = 0; i < n; ++i) {
+    SceKernelThreadInfo ti;
+    memset(&ti, 0, sizeof(ti));
+    ti.size = sizeof(ti);
+    if (sceKernelReferThreadStatus(ids[i], &ti) != 0) continue;
+    t[k].id = ids[i];
+    t[k].us = ((unsigned long long)ti.runClocks.hi << 32) | ti.runClocks.low;
+    snprintf(t[k].name, sizeof(t[k].name), "%s", ti.name);
+    k++;
+  }
+  return k;
+}
+
+static unsigned long long now_us(void)
+{
+  return sceKernelGetSystemTimeWide();
+}
+
+static void xd_add_io(xdiag *d, unsigned long long dt)
+{
+  d->io_us += dt;
+  if (dt > d->io_max) d->io_max = (unsigned)dt;
+}
+
+static void xd_add_net(xdiag *d, unsigned long long dt)
+{
+  d->net_us += dt;
+  if (dt > d->net_max) d->net_max = (unsigned)dt;
+  d->chunks++;
+}
+
+static void xd_start(xdiag *d, kdc_xfer *x, kdc_conn *c)
+{
+  kdc_conn_stats junk;
+  char cs[96];
+  memset(d, 0, sizeof(*d));
+  d->t_us = now_us();
+  d->done0 = x->done;
+  d->self = sceKernelGetThreadId();
+  d->nthr = xd_threads(d->thr);
+  kdc_conn_stats_take(c, &junk);
+  memset(&x->diag, 0, sizeof(x->diag));
+  kdc_sock_log_info(c->fd, x->sending ? "payload, sending" : "payload, receiving");
+  kdc_conn_describe(c, cs, sizeof(cs));
+  kdc_log("diag tls session: %s | threads readable: %d", cs, d->nthr);
+  c->last_send_ok_us = 0;
+}
+
+/* Where did a TLS handshake spend its time? Right after kdc_conn_handshake(). */
+static void log_handshake(kdc_conn *c, const char *role, unsigned long long t0_us, int rc)
+{
+  kdc_conn_stats s;
+  unsigned long long total = now_us() - t0_us;
+  long long ours;
+  if (!kdc_log_enabled()) return;
+  kdc_conn_stats_take(c, &s);
+  ours = (long long)total - (long long)(s.br_sel_us + s.bs_sel_us + s.bs_send_us + s.bs_nap_us);
+  kdc_log("diag handshake (%s) rc=%d total %u ms: waiting for peer data %u (recv n=%u %uB, select timeouts %u) | waiting for send room %u (timeouts %u) | send() n=%u %uB %u (max %u) | remainder (our computation) %d [ms]",
+          role, rc, MS(total),
+          MS(s.br_sel_us), s.br_calls, (unsigned)s.br_bytes, s.br_timeouts,
+          MS(s.bs_sel_us), s.bs_timeouts,
+          s.bs_calls, (unsigned)s.bs_bytes, MS(s.bs_send_us), MS(s.bs_send_max_us),
+          (int)(ours / 1000LL));
+}
+
+static void xd_tick(xdiag *d, kdc_xfer *x, kdc_conn *c, int force)
+{
+  unsigned long long now = now_us(), span, bytes;
+  kdc_conn_stats s;
+  int pool, maxi, fr;
+  const char *dir = x->sending ? "send" : "recv";
+
+  if (!force && now - d->t_us < 1000000ULL) return;
+  span = now - d->t_us;
+  bytes = x->done - d->done0;
+  if (!kdc_log_enabled() || span == 0) goto reset;
+  kdc_conn_stats_take(c, &s);
+
+  kdc_log("diag %s %ums: %uKB (%uKB/s) chunks=%u | %s %u (max %u) | tls %s %u (max %u) | svc n=%u %u (max %u) gapmax=%u | draw n=%u %u (max %u) [ms]",
+          dir, MS(span), (unsigned)(bytes >> 10), (unsigned)((bytes * 1000000ULL / span) >> 10),
+          d->chunks,
+          x->sending ? "file-read" : "file-write", MS(d->io_us), MS(d->io_max),
+          x->sending ? "write" : "read", MS(d->net_us), MS(d->net_max),
+          x->diag.calls, MS(x->diag.svc_us), MS(x->diag.svc_max_us), MS(x->diag.gap_max_us),
+          x->diag.draws, MS(x->diag.draw_us), MS(x->diag.draw_max_us));
+
+  if (x->sending) {
+    kdc_log("diag tls-w: ssl_write n=%u want=%u acc=%uKB %u (max %u) | select %u (max %u) timeouts=%u | send() n=%u %uKB (max piece %u B) partial=%u full=%u zero=%u err=%u errno=%d %u (max %u) nap=%u [ms]",
+            s.sw_calls, s.sw_want, (unsigned)(s.sw_bytes >> 10), MS(s.sw_us), MS(s.sw_max_us),
+            MS(s.bs_sel_us), MS(s.bs_sel_max_us), s.bs_timeouts,
+            s.bs_calls, (unsigned)(s.bs_bytes >> 10), s.bs_acc_max, s.bs_partial,
+            s.bs_blocked, s.bs_zero, s.bs_err, s.bs_errno,
+            MS(s.bs_send_us), MS(s.bs_send_max_us), MS(s.bs_nap_us));
+    kdc_log("diag send-gaps (time between accepted send() calls): <5ms:%u <20:%u <50:%u <100:%u <250:%u <500:%u <1000:%u >=1000:%u | longest %u ms",
+            s.bs_gap[0], s.bs_gap[1], s.bs_gap[2], s.bs_gap[3], s.bs_gap[4],
+            s.bs_gap[5], s.bs_gap[6], s.bs_gap[7], MS(s.bs_gap_max_us));
+  } else {
+    kdc_log("diag tls-r: ssl_read n=%u want=%u got=%uKB %u (max %u) | select %u (max %u) timeouts=%u | recv() n=%u %uKB %u (max %u) [ms]",
+            s.sr_calls, s.sr_want, (unsigned)(s.sr_bytes >> 10), MS(s.sr_us), MS(s.sr_max_us),
+            MS(s.br_sel_us), MS(s.br_sel_max_us), s.br_timeouts,
+            s.br_calls, (unsigned)(s.br_bytes >> 10), MS(s.br_recv_us), MS(s.br_recv_max_us));
+  }
+
+  kdc_net_pool_stat(&pool, &maxi, &fr);
+  kdc_log("diag net: pool=%d maximum=%d free=%d | wifi=%d%% ch=%d", pool, maxi, fr,
+          x->wifi_pct, x->wifi_channel);
+
+  /* CPU share of each thread over the span, busiest first. */
+  {
+    xthr cur[XD_THR];
+    unsigned pct[XD_THR];
+    char line[300];
+    int n = xd_threads(cur), i, j, shown = 0, len;
+    for (i = 0; i < n; ++i) {
+      unsigned long long prev = cur[i].us;           /* new thread: all of it */
+      for (j = 0; j < d->nthr; ++j)
+        if (d->thr[j].id == cur[i].id) { prev = d->thr[j].us; break; }
+      pct[i] = cur[i].us > prev ? (unsigned)(((cur[i].us - prev) * 1000ULL) / span) : 0;  /* tenths of a percent */
+    }
+    len = snprintf(line, sizeof(line), "diag cpu:");
+    while (shown < 8 && len < (int)sizeof(line) - 48) {
+      int best = -1;
+      for (i = 0; i < n; ++i)
+        if (pct[i] >= 10 && (best < 0 || pct[i] > pct[best])) best = i;
+      if (best < 0) break;
+      len += snprintf(line + len, sizeof(line) - (size_t)len, " %s%s %u.%u%%",
+                      cur[best].id == d->self ? "*" : "", cur[best].name,
+                      pct[best] / 10, pct[best] % 10);
+      pct[best] = 0;
+      shown++;
+    }
+    if (shown == 0) snprintf(line + len, sizeof(line) - (size_t)len, " (nothing above 1%%, %d threads)", n);
+    kdc_log("%s", line);
+    memcpy(d->thr, cur, sizeof(cur[0]) * (size_t)n);
+    d->nthr = n;
+  }
+
+reset:
+  d->t_us = now;
+  d->done0 = x->done;
+  d->io_us = d->net_us = 0;
+  d->io_max = d->net_max = d->chunks = 0;
+  memset(&x->diag, 0, sizeof(x->diag));
+  x->diag.last_exit_us = now;
+}
+
 /* ---- names ----------------------------------------------------------------- */
 
 static void sanitize_name(const char *in, char *out, size_t n)
@@ -126,6 +300,8 @@ static int receive_payload(kdc_link *l, const char *wire_name,
   kdc_kind kind;
   kdc_conn c;
   kdc_xfer x;
+  xdiag dg;
+  unsigned long long t_hs;
   SceUID out = -1;
   kdc_wr *wr = NULL;
   unsigned char *buf = NULL;
@@ -196,8 +372,10 @@ static int receive_payload(kdc_link *l, const char *wire_name,
   /* Payload channel: we opened the TCP connection, so we are the TLS client. */
   xfer_phase(&x, R_TLS, NULL);
   xfer_status(&x, "TLS handshake (we are the client)");
+  t_hs = now_us();
   rc = kdc_conn_handshake(&c, fd, 0, TLS_MS);
   fd = -1;                       /* owned by c from here on */
+  log_handshake(&c, "client", t_hs, rc);
   if (rc != 0) {
     if (rc == -1) strcpy(err, "timeout"); else kdc_tls_errstr(rc, err, sizeof(err));
     kdc_log("data TLS (client) failed: %d", rc);
@@ -212,12 +390,19 @@ static int receive_payload(kdc_link *l, const char *wire_name,
   /* A second thread writes to the memory stick while this one keeps reading
    * and decrypting. If the ring cannot be had, writes are done in place. */
   wr = kdc_wr_open(out, WRITE_RING);
+  kdc_log("diag recv: write-behind ring %s", wr ? "in use" : "NOT available (writing in place)");
   last_data = mono_ms();
+  xd_start(&dg, &x, &c);
   while (got < size) {
     size_t want = (size - got > CHUNK) ? CHUNK : (size_t)(size - got);
     int r;
+    unsigned long long t_a, t_b;
+    xd_tick(&dg, &x, &c, 0);
     if (xfer_service(&x)) break;
+    t_a = now_us();
     r = kdc_conn_read(&c, buf, want, 100);
+    t_b = now_us();
+    if (r > 0) xd_add_net(&dg, t_b - t_a); else dg.net_us += t_b - t_a;
     if (r > 0) {
       if (wr) {
         int w = kdc_wr_put(wr, buf, (size_t)r, xfer_abort_cb, &x);
@@ -230,6 +415,7 @@ static int receive_payload(kdc_link *l, const char *wire_name,
         snprintf(msg, sizeof(msg), "Write failed (memory stick full or removed?)");
         break;
       }
+      xd_add_io(&dg, now_us() - t_b);
       got += (unsigned long long)r;
       last_data = mono_ms();
       xfer_progress(&x, got);
@@ -241,6 +427,9 @@ static int receive_payload(kdc_link *l, const char *wire_name,
     }
   }
   xfer_progress(&x, got);
+  xd_tick(&dg, &x, &c, 1);
+  kdc_log("diag recv total: %llu of %llu bytes, data phase %llu ms", got, size,
+          x.data_t0 ? mono_ms() - x.data_t0 : 0ULL);
   if (got == size) {
     xfer_phase(&x, R_SAVE, wr ? "writing the last data" : NULL);
     ok = 1;
@@ -343,6 +532,8 @@ int kdc_share_send_file(kdc_link *l, const char *path)
   SceUID in = -1;
   kdc_conn c;
   kdc_xfer x;
+  xdiag dg;
+  unsigned long long t_hs;
   unsigned char *buf = NULL;
   unsigned long long size = 0, sent = 0, t0;
   const char *name = base_of(path);
@@ -405,8 +596,10 @@ int kdc_share_send_file(kdc_link *l, const char *path)
   /* Payload channel: the peer opened the TCP connection, we are TLS server. */
   xfer_phase(&x, S_TLS, NULL);
   xfer_status(&x, "TLS handshake (we are the server)");
+  t_hs = now_us();
   rc = kdc_conn_handshake(&c, fd, 1, TLS_MS);
   fd = -1;                       /* owned by c from here on */
+  log_handshake(&c, "server", t_hs, rc);
   if (rc != 0) {
     if (rc == -1) strcpy(err, "timeout"); else kdc_tls_errstr(rc, err, sizeof(err));
     kdc_log("data TLS (server) failed: %d", rc);
@@ -418,13 +611,25 @@ int kdc_share_send_file(kdc_link *l, const char *path)
 
   xfer_phase(&x, S_DATA, NULL);
   xfer_status(&x, "Sending...");
+  /* From here the socket never blocks inside send(): every write returns after
+   * at most a few KB, so the loop below (and xfer_service with it) keeps
+   * running however slowly the other device takes the data. */
+  kdc_conn_nonblocking_send(&c);
+  xd_start(&dg, &x, &c);
   while (sent < size) {
     size_t want = (size - sent > CHUNK) ? CHUNK : (size_t)(size - sent);
     int r;
+    unsigned long long t_a, t_b, t_c;
+    xd_tick(&dg, &x, &c, 0);
     if (xfer_service(&x)) break;
+    t_a = now_us();
     r = sceIoRead(in, buf, (unsigned int)want);
+    t_b = now_us();
+    xd_add_io(&dg, t_b - t_a);
     if (r <= 0) { snprintf(msg, sizeof(msg), "Read error on the file"); break; }
     r = kdc_conn_write(&c, buf, (size_t)r);
+    t_c = now_us();
+    xd_add_net(&dg, t_c - t_b);
     if (r < 0) {
       if (!x.reason) snprintf(msg, sizeof(msg), "Connection lost while sending (device stopped reading)");
       break;
@@ -433,6 +638,9 @@ int kdc_share_send_file(kdc_link *l, const char *path)
     xfer_progress(&x, sent);
   }
   xfer_progress(&x, sent);
+  xd_tick(&dg, &x, &c, 1);
+  kdc_log("diag send total: %llu of %llu bytes, data phase %llu ms", sent, size,
+          x.data_t0 ? mono_ms() - x.data_t0 : 0ULL);
   if (sent == size && !x.reason) {
     xfer_phase(&x, S_CLOSE, NULL);
     ok = 1;

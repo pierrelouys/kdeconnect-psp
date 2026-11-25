@@ -26,15 +26,25 @@
 extern "C" {
 #endif
 
-/* HOME > Exit Game. The exit callback (main.c) clears g_running; every frame
- * and every input poll in the UI layer then calls app_exit(), which shuts down
- * cleanly on the main thread. */
+/* HOME > Exit Game. The exit callback (main.c) clears g_running; every input
+ * poll and every wait for a frame in the UI layer (always on the calling,
+ * main thread) then calls app_exit(), which shuts down cleanly. */
 extern volatile int g_running;
 void app_exit(void) __attribute__((noreturn));
 #define UI_EXIT_IF_REQUESTED() do { if (!g_running) app_exit(); } while (0)
 
-/* Brings up the GU, loads the fonts. Call once, first. */
+/* Brings up the GU, loads the fonts and starts the UI thread. Call once,
+ * first. From then on ALL drawing happens on that thread, at the display's
+ * pace, so the screen keeps refreshing whatever the rest of the app is doing.
+ * Other threads only choose what is shown (the calls below). A screen callback
+ * runs on the UI thread with the draw lock held: it may read shared state but
+ * must not call anything that takes the lock (ui_msg, ui_set_screen, ...). */
 void ui_init(void);
+
+/* The draw lock. Take it around changes to state a screen callback reads when
+ * a half-updated value could matter (lists rebuilt in place, buffers freed). */
+void ui_lock(void);
+void ui_unlock(void);
 
 /* The screen drawn by ui_redraw()/ui_msg(). `fn` only issues drawing calls
  * (ui_fill/ui_text/...); the frame is opened and presented by the UI layer.
@@ -42,11 +52,14 @@ void ui_init(void);
 void ui_set_screen(void (*fn)(void));
 void (*ui_get_screen(void))(void);
 
-/* Render one frame of the current screen. */
+/* Show the current screen; returns once a frame with it has been presented,
+ * so calling it in a loop paces the loop to the display. */
 void ui_redraw(void);
-/* Render one frame of `fn` (does not change the current screen). Blocks until
- * the next vertical blank, so calling it in a loop paces the loop. */
+/* Show `fn` (does not change the current screen) and wait for that frame. The
+ * UI thread keeps showing `fn` until another screen is requested. */
 void ui_draw(void (*fn)(void));
+/* Same as ui_draw, but returns at once. For code that must not lose time. */
+void ui_show(void (*fn)(void));
 
 /* Append a status line (and redraw). */
 void ui_msg(const char *fmt, ...);

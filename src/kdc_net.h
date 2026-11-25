@@ -81,11 +81,21 @@ int  kdc_sock_accept(int listen_fd, char ip_out[16]);
  * file (receiving != 0: receive buffer, else send buffer). Sized from the free
  * network pool (at most half of it, 64 KB maximum); never shrinks a buffer. */
 void kdc_sock_payload_buffers(int fd, int receiving);
+/* Non-blocking mode on/off (SO_NONBLOCK). */
+void kdc_sock_set_nonblock(int fd, int on);
+/* Pending socket error (SO_ERROR, cleared by the read): 0 = none. A failed
+ * non-blocking send() with no pending error only means "buffer full". */
+int  kdc_sock_error(int fd);
 int  kdc_sock_wait_read(int fd, int ms);           /* 1 ready, 0 timeout, <0 err */
 int  kdc_sock_wait_write(int fd, int ms);
 int  kdc_sock_sendto(int fd, const char *ip, int port, const void *buf, size_t n);
 int  kdc_sock_recvfrom(int fd, void *buf, size_t n, char ip_out[16]);
 void kdc_sock_close(int fd);
+/* Diagnostics: logs the buffer sizes, low-water marks, TCP_NODELAY and
+ * TCP_MAXSEG the socket actually has, and the network pool state. */
+void kdc_sock_log_info(int fd, const char *tag);
+/* Network pool state (sceNetGetMallocStat). Returns 0, or <0 if unreadable. */
+int  kdc_net_pool_stat(int *pool, int *maximum, int *free_bytes);
 
 #ifdef __cplusplus
 }

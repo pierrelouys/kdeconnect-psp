@@ -433,6 +433,19 @@ static void set_nonblock(int fd, int on)
   setsockopt(fd, SOL_SOCKET, SO_NONBLOCK, &v, sizeof(v));
 }
 
+void kdc_sock_set_nonblock(int fd, int on)
+{
+  if (fd >= 0) set_nonblock(fd, on);
+}
+
+int kdc_sock_error(int fd)
+{
+  int err = 0;
+  socklen_t el = sizeof(err);
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0) return 0;
+  return err;
+}
+
 static void tune_tcp(int fd)
 {
   int one = 1;
@@ -651,6 +664,37 @@ int kdc_sock_recvfrom(int fd, void *buf, size_t n, char ip_out[16])
 void kdc_sock_close(int fd)
 {
   if (fd >= 0) close(fd);
+}
+
+int kdc_net_pool_stat(int *pool, int *maximum, int *free_bytes)
+{
+  SceNetMallocStat st;
+  if (sceNetGetMallocStat(&st) < 0) { *pool = *maximum = *free_bytes = -1; return -1; }
+  *pool = st.pool;
+  *maximum = st.maximum;
+  *free_bytes = st.free;
+  return 0;
+}
+
+static int sockopt_int(int fd, int level, int opt)
+{
+  int v = 0;
+  socklen_t l = sizeof(v);
+  if (getsockopt(fd, level, opt, &v, &l) != 0) return -1;
+  return v;
+}
+
+void kdc_sock_log_info(int fd, const char *tag)
+{
+  int pool, maxi, fr;
+  if (fd < 0 || !kdc_log_enabled()) return;
+  kdc_net_pool_stat(&pool, &maxi, &fr);
+  kdc_log("diag sock %d (%s): sndbuf=%d rcvbuf=%d sndlowat=%d rcvlowat=%d nodelay=%d maxseg=%d | net pool=%d maximum=%d free=%d",
+          fd, tag,
+          sockopt_int(fd, SOL_SOCKET, SO_SNDBUF), sockopt_int(fd, SOL_SOCKET, SO_RCVBUF),
+          sockopt_int(fd, SOL_SOCKET, SO_SNDLOWAT), sockopt_int(fd, SOL_SOCKET, SO_RCVLOWAT),
+          sockopt_int(fd, IPPROTO_TCP, TCP_NODELAY), sockopt_int(fd, IPPROTO_TCP, TCP_MAXSEG),
+          pool, maxi, fr);
 }
 
 /* ---- reachability probe -------------------------------------------------- */

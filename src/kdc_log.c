@@ -1,4 +1,9 @@
 #include "kdc_log.h"
+
+/* Whether logging is on when settings.ini has no "log" entry. build.sh release sets it to 0. */
+#ifndef KDC_LOG_DEFAULT
+#define KDC_LOG_DEFAULT 1
+#endif
 #include "kdc_paths.h"
 #include "kdc_store.h"
 
@@ -27,7 +32,7 @@ int kdc_log_enabled(void)
 
 int kdc_log_setting(void)
 {
-  return kdc_setting_int("log", 1) != 0;
+  return kdc_setting_int("log", KDC_LOG_DEFAULT) != 0;
 }
 
 void kdc_log_set(int on)

@@ -59,9 +59,12 @@ for tool in cmake psp-gcc psp-prxgen psp-build-exports psp-fixup-imports mksfoex
   command -v "$tool" >/dev/null 2>&1 || die "$tool not found. Check PSPDEV=$PSPDEV and PATH."
 done
 
-say "Configuring and building (-j$JOBS): one compile, PRX and EBOOT linked from the same objects"
-cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_TOOLCHAIN_FILE="$PSPDEV/psp/share/pspdev.cmake"
-cmake --build "$BUILD_DIR" --parallel "$JOBS"
+# build.sh sets KDC_SKIP_BUILD=1 when it has already built everything.
+if [[ "${KDC_SKIP_BUILD:-0}" != 1 ]]; then
+  say "Configuring and building (-j$JOBS): one compile, PRX and EBOOT linked from the same objects"
+  cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_TOOLCHAIN_FILE="$PSPDEV/psp/share/pspdev.cmake"
+  cmake --build "$BUILD_DIR" --parallel "$JOBS"
+fi
 
 PSPLINK_HOST_DIR="$HOST_DIR" "$SCRIPT_DIR/../stage-dist.sh" "$BUILD_DIR"
 

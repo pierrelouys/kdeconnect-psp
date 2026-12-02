@@ -1,5 +1,6 @@
 build/
-build/
 build-standalone/
 build-psplink/
 dist/
+KDECONNECT_PSP_*/
+build-release/

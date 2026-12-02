@@ -26,4 +26,4 @@ Build parallelism defaults to `nproc`; override with `JOBS=N`. Other overrides:
 In the PSPLink build, runtime files (`device.key.pem`, `device.crt.pem`,
 `settings.ini`, `peers.txt`, `paired/`, `received/`, and the extracted
 `kcall.prx`, `kdeconnect-psp.log`) live on `host0:/`, i.e. in `dist/psplink/`, and survive relaunches.
-The standalone Memory Stick layout is staged in `dist/memstick/PSP/GAME/KDECONNECT/`.
+The release folder (`KDECONNECT_PSP_YYYYMMDD/`, 31 characters at most) is packaged by `./build.sh release`, not by this runner.

@@ -21,7 +21,7 @@ standalone: configure
 psplink: configure
 	cmake --build $(BUILD) --target kdeconnect-psp-prx --parallel $(JOBS)
 
-# Build everything once and stage dist/.
+# Build everything once and stage dist/psplink/ (release packaging is ./build.sh release).
 dist: configure
 	cmake --build $(BUILD) --parallel $(JOBS)
 	./tools/stage-dist.sh $(BUILD)

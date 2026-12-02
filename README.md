@@ -1,4 +1,4 @@
-# kdeconnect-psp
+# KDE Connect PSP
 
 A KDE Connect client for the PSP. It talks to the Android and Windows versions of KDE Connect, and does one thing: file transfers, in both directions. No notifications, clipboard sync, remote input or anything else. Shared text and URLs from the other device are saved as `.txt` files.
 

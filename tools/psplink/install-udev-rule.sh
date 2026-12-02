@@ -20,4 +20,4 @@ if command -v udevadm >/dev/null 2>&1; then
     udevadm trigger --subsystem-match=usb --attr-match=idVendor=054c --attr-match=idProduct=01c9 || true
 fi
 echo "Installed $DEST."
-echo "Reconnect the PSP USB cable (or detach/reattach it with usbipd), then run ./tools/psplink/run.sh as your normal user."
+echo "Reconnect the PSP USB cable (or detach/reattach it with usbipd), then run bash tools/psplink/run.sh as your normal user."

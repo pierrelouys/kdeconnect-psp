@@ -77,9 +77,13 @@ exit $LASTEXITCODE
         die "Could not run usbipd. The diagnostic above explains whether installation failed or the Windows USBIPD service/tool is unavailable."
     fi
     output="$(printf '%s\n' "$output" | tr -d '\r')"
-    row="$(printf '%s\n' "$output" | awk 'tolower($0) ~ /054c:01c9|psp type b|sony psp/ { print; exit }')"
+    # Only a row with a real BUSID counts: a saved (persisted) entry for a PSP that is not plugged in has none.
+    row="$(printf '%s\n' "$output" | awk 'tolower($0) ~ /054c:01c9|psp type b|sony psp/ { for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+-[0-9]+$/) { print; exit } }')"
     if [[ -z "$row" ]]; then
         printf '%s\n' "$output" >&2
+        if grep -qiE '054c:01c9|psp type b|sony psp' <<< "$output"; then
+            die "usbipd only lists a saved PSP entry with no BUSID, so the PSP is not connected right now. Start PSPLINK on the PSP, connect the USB cable, and retry."
+        fi
         die "Windows usbipd does not list a PSP Type-B device (054c:01c9). Make sure the PSP is running PSPLink, install the PSP Type-B libusb-win32 driver with Zadig as described in the PSPDEV WSL guide, reconnect it, then rerun this script."
     fi
 

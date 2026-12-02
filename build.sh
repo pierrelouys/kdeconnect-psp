@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # One build script for kdeconnect-psp.
 #
-#   ./build.sh           build the EBOOT.PBP only            -> build/standalone/EBOOT.PBP
-#   ./build.sh release   build the EBOOT and package KDECONNECT_PSP_YYYYMMDD/ at the repo root
-#   ./build.sh all       build everything (EBOOT and the PSPLink PRX), package KDECONNECT_PSP_YYYYMMDD/,
+#   bash build.sh        build the EBOOT.PBP only            -> build/standalone/EBOOT.PBP
+#   bash build.sh release   build the EBOOT and package KDECONNECT_PSP_YYYYMMDD/ at the repo root
+#   bash build.sh all       build everything (EBOOT and the PSPLink PRX), package KDECONNECT_PSP_YYYYMMDD/,
 #                        stage the PSPLink folder (dist/psplink/) and run the PRX through PSPLink
-#   ./build.sh clean
+#   bash build.sh clean
 #
 # release builds with logging off by default (-DKDC_LOG_DEFAULT=0, in build-release/); psp and all leave it on.
 # The release folder holds the EBOOT, README, LICENSE and THIRD_PARTY_NOTICES.md. The PRX is for PSPLink only:
